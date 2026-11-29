@@ -184,21 +184,6 @@ def serve_user_guide_pdf() -> FileResponse:
     raise HTTPException(status_code=404, detail="User guide PDF not found.")
 
 
-@app.get("/Qelvari_Research_Paper.pdf", include_in_schema=False)
-def serve_research_paper_pdf() -> FileResponse:
-    for candidate in (
-        PACKAGE_ROOT / "public" / "Qelvari_Research_Paper.pdf",
-        PACKAGE_ROOT / "Qelvari_Research_Paper.pdf",
-    ):
-        if candidate.exists():
-            return FileResponse(
-                path=candidate,
-                media_type="application/pdf",
-                filename="Qelvari_Research_Paper.pdf",
-            )
-    raise HTTPException(status_code=404, detail="Research paper PDF not found.")
-
-
 @app.get("/api/health")
 def health_check() -> dict:
     return {"status": "ok", "service": "qelvari", "version": "2.5.0", "storage": str(get_storage_root())}
