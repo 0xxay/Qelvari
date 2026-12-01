@@ -138,7 +138,7 @@ def _read_state_payload(dataset_name: str = "unsw", session_id: Optional[str] = 
     if csv_file.exists():
         df = pd.read_csv(csv_file)
         if not df.empty:
-            df = df.fillna("")
+            df = df.astype(object).where(pd.notna(df), "")
             history = df.to_dict(orient="records")
             latest = history[-1]
 
