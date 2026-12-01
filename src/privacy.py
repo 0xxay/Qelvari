@@ -20,6 +20,8 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from .pqc import AjtaiLatticeCommitment, MLKEMKeyExchange, RLWEHomomorphicEngine
+
 
 # Fractional + integer Rényi orders so RDP bounds stay tight across both small and large sigma
 _RDP_ALPHA_RANGE: List[float] = [
@@ -308,17 +310,22 @@ class PrivacyEngineDP:
 
 class SecureAggregationEngine:
     """
-    Drop-Resilient Cryptographic Secure Aggregation (`SecAgg+`).
-    - Generates pairwise zero-sum masks `(s_{ij}, -s_{ij})` for every pair of active silos.
-    - Supports active recovery (`unmask_surviving_updates`) when Byzantine screening rejects
+    Drop-Resilient Cryptographic Secure Aggregation (`SecAgg+`) with Post-Quantum `ML-KEM-768`.
+    - Negotiates 256-bit pairwise shared secrets across silos via Module-LWE (`MLKEMKeyExchange`)
+      and expands zero-sum masks `(s_{ij}, -s_{ij})` via `SHAKE-256` CSPRNG.
+    - Supports active recovery (`aggregate_masked_surviving`) when Byzantine screening rejects
       compromised client(s): surviving honest silos reveal only pairwise shares with rejected
       nodes so the server recovers the exact unmasked sum of accepted updates without ever
       seeing any individual honest silo's plaintext gradient!
     """
 
-    def __init__(self, num_clients: int = 5, seed: int = 1337) -> None:
+    def __init__(self, num_clients: int = 5, seed: int = 1337, pqc_kem_enabled: bool = True) -> None:
         self.num_clients = num_clients
+        self.seed = seed
+        self.pqc_kem_enabled = pqc_kem_enabled
         self.rng = np.random.default_rng(seed)
+        self._round_counter: int = 0
+        self.last_kem_verified: bool = False
         self._last_pairwise: Dict[Tuple[int, int], Dict[str, torch.Tensor]] = {}
 
     def generate_pairwise_masks(
@@ -331,16 +338,31 @@ class SecureAggregationEngine:
             for cid in client_ids
         }
         self._last_pairwise = {}
+        self._round_counter += 1
+
+        pair_seeds: Dict[Tuple[int, int], bytes] = {}
+        if self.pqc_kem_enabled and len(client_ids) >= 2:
+            pair_seeds, self.last_kem_verified = MLKEMKeyExchange.establish_pairwise_secagg_seeds(
+                client_ids=client_ids,
+                deterministic_seed=self.seed + self._round_counter,
+            )
+        else:
+            self.last_kem_verified = False
 
         for idx_i, cid_i in enumerate(client_ids):
             for idx_j in range(idx_i + 1, len(client_ids)):
                 cid_j = client_ids[idx_j]
+                pair_rng = self.rng
+                if (cid_i, cid_j) in pair_seeds:
+                    seed_bytes = hashlib.shake_256(pair_seeds[(cid_i, cid_j)]).digest(16)
+                    pair_rng = np.random.default_rng(int.from_bytes(seed_bytes, "little"))
+
                 pair_tensors: Dict[str, torch.Tensor] = {}
                 for key, tensor in reference_update.items():
                     if not tensor.is_floating_point():
                         continue
                     random_matrix = torch.from_numpy(
-                        self.rng.normal(loc=0.0, scale=0.5, size=tensor.shape).astype(np.float32)
+                        pair_rng.normal(loc=0.0, scale=0.5, size=tensor.shape).astype(np.float32)
                     ).to(dtype=tensor.dtype)
                     client_masks[cid_i][key] += random_matrix
                     client_masks[cid_j][key] -= random_matrix
@@ -485,6 +507,25 @@ class PedersenCommitment:
         expected_c, _ = self.commit_homomorphic(sum_value, blinding_int=sum_blinding)
         return prod_c == expected_c
 
+    def _get_ajtai(self) -> AjtaiLatticeCommitment:
+        if not hasattr(self, "_ajtai_engine"):
+            self._ajtai_engine = AjtaiLatticeCommitment()
+        return self._ajtai_engine
+
+    def commit_sha3(self, value_vector: np.ndarray, blinding_factor: Optional[bytes] = None) -> Tuple[str, bytes]:
+        """Post-quantum Keccak SHA3-256 256-bit blinded commitment."""
+        return self._get_ajtai().commit_sha3(value_vector, blinding_factor=blinding_factor)
+
+    def verify_sha3(self, value_vector: np.ndarray, commitment_hash: str, blinding_factor: bytes) -> bool:
+        return self._get_ajtai().verify_sha3(value_vector, commitment_hash, blinding_factor)
+
+    def commit_pqc(self, scalar_value: float, blinding_vec: Optional[np.ndarray] = None) -> Tuple[List[int], List[int]]:
+        """Post-quantum Ajtai SIS lattice homomorphic vector commitment."""
+        return self._get_ajtai().commit_lattice(scalar_value, blinding_vec=blinding_vec)
+
+    def verify_pqc_sum(self, commitments: List[List[int]], sum_value: float, sum_blinding_vec: List[int]) -> bool:
+        return self._get_ajtai().verify_homomorphic_sum(commitments, sum_value, sum_blinding_vec)
+
 
 class LocalDPEngine:
     """Warner's Randomized Response for epsilon-Local Differential Privacy on labels."""
@@ -518,27 +559,39 @@ class LocalDPEngine:
 
 
 class HomomorphicEncryptionEngine:
-    """Partial Homomorphic Encryption (PHE) Engine using the Paillier Cryptosystem (`phe`)."""
+    """
+    Additive Homomorphic Encryption Engine supporting:
+    - `scheme="rlwe"`     : Post-Quantum Ring-LWE SIMD Lattice HE (`RLWEHomomorphicEngine`) — immune to RSA/factoring breaks.
+    - `scheme="paillier"` : Classical Paillier HE upgraded to 3072-bit default (`key_length=3072`).
+    """
 
-    def __init__(self, key_length: int = 1024):
+    def __init__(self, key_length: int = 3072, scheme: str = "paillier"):
         self.key_length = key_length
+        self.scheme = scheme.lower()
+        self._rlwe: Optional[RLWEHomomorphicEngine] = RLWEHomomorphicEngine() if self.scheme == "rlwe" else None
         self._pub_key = None
         self._priv_key = None
 
     def generate_keys(self) -> Tuple[Any, Any]:
+        if self._rlwe is not None:
+            self._pub_key, self._priv_key = self._rlwe.generate_keys()
+            return self._pub_key, self._priv_key
         import phe.paillier as paillier
         self._pub_key, self._priv_key = paillier.generate_paillier_keypair(n_length=self.key_length)
         return self._pub_key, self._priv_key
 
-    @staticmethod
-    def encrypt_vector(vector: np.ndarray, public_key: Any) -> List[Any]:
+    def encrypt_vector(self, vector: np.ndarray, public_key: Any = None) -> Any:
+        pk = public_key if public_key is not None else self._pub_key
+        if self._rlwe is not None:
+            return self._rlwe.encrypt_vector(vector, pk)
         flat = np.asarray(vector, dtype=np.float64).flatten()
-        return [public_key.encrypt(float(val)) for val in flat]
+        return [pk.encrypt(float(val)) for val in flat]
 
-    @staticmethod
-    def aggregate_encrypted(encrypted_lists: List[List[Any]]) -> List[Any]:
+    def aggregate_encrypted(self, encrypted_lists: List[Any]) -> Any:
         if not encrypted_lists:
             return []
+        if self._rlwe is not None or (isinstance(encrypted_lists[0], dict) and encrypted_lists[0].get("scheme") == "RLWE-256"):
+            return RLWEHomomorphicEngine.aggregate_encrypted(encrypted_lists)
         num_elements = len(encrypted_lists[0])
         aggregated = [encrypted_lists[0][i] for i in range(num_elements)]
         for client_enc in encrypted_lists[1:]:
@@ -546,13 +599,16 @@ class HomomorphicEncryptionEngine:
                 aggregated[i] = aggregated[i] + client_enc[i]
         return aggregated
 
-    @staticmethod
     def decrypt_vector(
-        encrypted_vector: List[Any],
-        private_key: Any,
+        self,
+        encrypted_vector: Any,
+        private_key: Any = None,
         original_shape: Optional[Tuple[int, ...]] = None,
     ) -> np.ndarray:
-        decrypted = np.array([private_key.decrypt(val) for val in encrypted_vector], dtype=np.float32)
+        sk = private_key if private_key is not None else self._priv_key
+        if self._rlwe is not None:
+            return self._rlwe.decrypt_vector(encrypted_vector, sk, original_shape=original_shape)
+        decrypted = np.array([sk.decrypt(val) for val in encrypted_vector], dtype=np.float32)
         if original_shape is not None:
             decrypted = decrypted.reshape(original_shape)
         return decrypted

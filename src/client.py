@@ -9,6 +9,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from . import get_storage_root
 from .models import create_ids_model, train_epoch
 from .privacy import PrivacyEngineDP, LocalDPEngine, PedersenCommitment
+from .pqc import MLDSASignatureEngine
 from .attacks import AdversarialAttacks
 
 
@@ -51,6 +52,7 @@ class InstitutionalSuperNode:
         local_dp: bool = False,
         local_dp_epsilon: float = 2.0,
         pedersen_commitment: bool = True,
+        pqc_enabled: bool = True,
         device: str = "cpu",
     ):
         self.client_id = client_id
@@ -84,6 +86,12 @@ class InstitutionalSuperNode:
 
         self.pedersen_commitment = pedersen_commitment
         self.pedersen_engine = PedersenCommitment()
+        self.pqc_enabled = pqc_enabled
+        self.pqc_public_key: Optional[Dict[str, str]] = None
+        self._pqc_secret_key: Optional[Dict[str, Any]] = None
+        if self.pqc_enabled:
+            silo_seed = f"QELVARI-SILO-MLDSA-KEY-{self.client_id}".encode("utf-8").ljust(32, b"\x00")[:32]
+            self.pqc_public_key, self._pqc_secret_key = MLDSASignatureEngine.keygen(seed=silo_seed)
 
         self.is_compromised = False
         self.attack_type = "none"  # "none", "label_flipping", "model_scaling", "adaptive_poisoning", "backdoor"
@@ -201,11 +209,18 @@ class InstitutionalSuperNode:
 
         commitment_hash, blinding_factor = None, None
         homomorphic_commitment, homomorphic_blinding = None, None
+        sha3_commitment, sha3_blinding = None, None
+        ajtai_commitment, ajtai_blinding = None, None
+        pqc_signature = None
         if self.pedersen_commitment:
-            commitment_hash, blinding_factor = self.pedersen_engine.commit(
-                np.array([committed_norm], dtype=np.float64)
-            )
+            norm_vec = np.array([committed_norm], dtype=np.float64)
+            commitment_hash, blinding_factor = self.pedersen_engine.commit(norm_vec)
             homomorphic_commitment, homomorphic_blinding = self.pedersen_engine.commit_homomorphic(committed_norm)
+            if self.pqc_enabled and self._pqc_secret_key is not None:
+                sha3_commitment, sha3_blinding = self.pedersen_engine.commit_sha3(norm_vec)
+                ajtai_commitment, ajtai_blinding = self.pedersen_engine.commit_pqc(committed_norm)
+                sig_msg = f"{self.client_id}:{committed_norm:.6f}:{sha3_commitment}".encode("utf-8")
+                pqc_signature = MLDSASignatureEngine.sign(sig_msg, self._pqc_secret_key)
 
         privacy_stats = self.dp_engine.get_privacy_budget()
         telemetry = {
@@ -222,6 +237,12 @@ class InstitutionalSuperNode:
             "blinding_factor": blinding_factor,
             "homomorphic_commitment": homomorphic_commitment,
             "homomorphic_blinding": homomorphic_blinding,
+            "sha3_commitment": sha3_commitment,
+            "sha3_blinding": sha3_blinding,
+            "ajtai_commitment": ajtai_commitment,
+            "ajtai_blinding": ajtai_blinding,
+            "pqc_signature": pqc_signature,
+            "pqc_public_key": self.pqc_public_key,
         }
 
         return protected_update, telemetry

@@ -30,6 +30,8 @@ def run_federated_experiment(
     noise_multiplier: float = 0.65,
     secagg_enabled: bool = True,
     paillier_enabled: bool = False,
+    pqc_enabled: bool = True,
+    lattice_he_enabled: bool = False,
     defense_strategy: str = "norm_clipping",
     attack_type: str = "none",
     compromised_client_id: int = 2,
@@ -91,6 +93,7 @@ def run_federated_experiment(
             local_dp=local_dp,
             local_dp_epsilon=local_dp_epsilon,
             pedersen_commitment=True,
+            pqc_enabled=pqc_enabled,
         )
         node.batch_size = batch_size
         if attack_type != "none" and cid == compromised_client_id:
@@ -110,11 +113,13 @@ def run_federated_experiment(
         defense_strategy=defense_strategy,
         secagg_enabled=secagg_enabled,
         paillier_enabled=paillier_enabled,
+        pqc_enabled=pqc_enabled,
+        lattice_he_enabled=lattice_he_enabled,
         num_clients=5,
         enable_audit_log=enable_audit_log,
     )
 
-    secagg_engine = SecureAggregationEngine(num_clients=5)
+    secagg_engine = SecureAggregationEngine(num_clients=5, pqc_kem_enabled=pqc_enabled)
     metrics_records: List[Dict[str, Any]] = []
 
     for r in range(1, num_rounds + 1):
@@ -177,7 +182,7 @@ def run_federated_experiment(
         if attack_type == "backdoor":
             print(f"  * Backdoor Attack Success Rate (ASR): {round_result['backdoor_asr']:.2%}")
         print(f"  * Privacy Budget (Opacus RDP): Tight RDP ε = {max_rdp_epsilon:.4f} (Linear ε = {max_epsilon:.2f}, δ = 1e-5)")
-        print(f"  * Commitments Verified: {round_result['commitments_verified']} | SecAgg+ Unmasked: {round_result['secagg_verified']} | Outliers Rejected: [{flagged_str}]")
+        print(f"  * Commitments Verified: {round_result['commitments_verified']} | SecAgg+ Unmasked: {round_result['secagg_verified']} | PQC KEM+DSA: {round_result.get('pqc_kem_verified', False)}/{round_result.get('pqc_signatures_verified', False)} | Outliers Rejected: [{flagged_str}]")
 
         record = {
             "round": r,
@@ -196,6 +201,10 @@ def run_federated_experiment(
             "rdp_epsilon": round(max_rdp_epsilon, 4),
             "dp_enabled": dp_enabled,
             "secagg_enabled": secagg_enabled,
+            "pqc_enabled": pqc_enabled,
+            "pqc_kem_verified": round_result.get("pqc_kem_verified", False),
+            "pqc_signatures_verified": round_result.get("pqc_signatures_verified", False),
+            "he_scheme": round_result.get("he_scheme", "disabled"),
             "commitments_verified": round_result["commitments_verified"],
             "secagg_verified": round_result["secagg_verified"],
             "attack_type": attack_type,
@@ -226,7 +235,9 @@ if __name__ == "__main__":
     parser.add_argument("--no_dp", action="store_true", help="Disable Differential Privacy")
     parser.add_argument("--no_opacus", action="store_true", help="Use client-level DP instead of per-sample Opacus DP-SGD")
     parser.add_argument("--no_secagg", action="store_true", help="Disable Secure Aggregation")
-    parser.add_argument("--paillier", action="store_true", help="Enable Paillier HE over output head")
+    parser.add_argument("--paillier", action="store_true", help="Enable Homomorphic Encryption over output head (RLWE-256 when PQC active, else Paillier-3072)")
+    parser.add_argument("--lattice_he", action="store_true", help="Enable Post-Quantum Ring-LWE (RLWE-256) SIMD Homomorphic Encryption")
+    parser.add_argument("--no_pqc", action="store_true", help="Disable Post-Quantum Cryptography suite (ML-KEM-768, Ajtai SIS, ML-DSA)")
     parser.add_argument(
         "--defense",
         type=str,
@@ -262,6 +273,8 @@ if __name__ == "__main__":
         use_opacus=not args.no_opacus,
         secagg_enabled=not args.no_secagg,
         paillier_enabled=args.paillier,
+        pqc_enabled=not args.no_pqc,
+        lattice_he_enabled=args.lattice_he,
         defense_strategy=args.defense,
         attack_type=args.attack,
         compromised_client_id=args.compromised_client,

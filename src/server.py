@@ -14,6 +14,7 @@ from . import get_storage_root
 from .models import create_ids_model, evaluate_model, save_model_checkpoint, AutoencoderIDSModel
 from .defenses import ByzantineDefenses, ClientReputationTracker
 from .privacy import SecureAggregationEngine, PedersenCommitment, HomomorphicEncryptionEngine
+from .pqc import MLDSASignatureEngine
 from .attacks import AdversarialAttacks
 
 
@@ -43,6 +44,8 @@ class CentralFederatedServer:
         defense_strategy: str = "norm_clipping",
         secagg_enabled: bool = True,
         paillier_enabled: bool = False,
+        pqc_enabled: bool = True,
+        lattice_he_enabled: bool = False,
         num_clients: int = 5,
         enable_audit_log: bool = True,
         device: str = "cpu",
@@ -56,6 +59,8 @@ class CentralFederatedServer:
         self.defense_strategy = defense_strategy
         self.secagg_enabled = secagg_enabled
         self.paillier_enabled = paillier_enabled
+        self.pqc_enabled = pqc_enabled
+        self.lattice_he_enabled = lattice_he_enabled
         self.num_clients = num_clients
         self.enable_audit_log = enable_audit_log
         self.device = torch.device(device)
@@ -65,12 +70,31 @@ class CentralFederatedServer:
         ).to(self.device)
         self.criterion = nn.CrossEntropyLoss()
 
-        self.secagg_engine = SecureAggregationEngine(num_clients=num_clients)
+        self.secagg_engine = SecureAggregationEngine(num_clients=num_clients, pqc_kem_enabled=pqc_enabled)
         self.reputation_tracker = ClientReputationTracker(num_clients=num_clients, decay=0.85)
         self.pedersen_engine = PedersenCommitment()
-        self.he_engine = HomomorphicEncryptionEngine(key_length=1024) if paillier_enabled else None
-        if self.he_engine is not None:
+
+        use_rlwe = lattice_he_enabled or (paillier_enabled and pqc_enabled)
+        if use_rlwe:
+            self.he_scheme = "RLWE-256"
+            self.he_engine: Optional[HomomorphicEncryptionEngine] = HomomorphicEncryptionEngine(scheme="rlwe")
             self.he_engine.generate_keys()
+        elif paillier_enabled:
+            self.he_scheme = "Paillier-3072"
+            self.he_engine = HomomorphicEncryptionEngine(key_length=3072, scheme="paillier")
+            self.he_engine.generate_keys()
+        else:
+            self.he_scheme = "disabled"
+            self.he_engine = None
+
+        self.server_pqc_pk: Optional[Dict[str, str]] = None
+        self._server_pqc_sk: Optional[Dict[str, Any]] = None
+        if self.pqc_enabled:
+            self.server_pqc_pk, self._server_pqc_sk = MLDSASignatureEngine.keygen(
+                seed=b"QELVARI-COORDINATOR-MLDSA-ROOT01"
+            )
+        self.last_pqc_commitments_verified: bool = False
+        self.last_pqc_signatures_verified: bool = False
 
         self.audit_log: List[Dict[str, Any]] = []
         self.prev_block_hash: str = "0" * 64
@@ -105,10 +129,13 @@ class CentralFederatedServer:
         client_telemetry: Optional[List[Dict[str, Any]]],
     ) -> Tuple[bool, List[int]]:
         """
-        Verifies both individual SHA-256 Pedersen norm bindings AND the discrete-log
-        homomorphic product of commitments across participating clients.
+        Verifies classical SHA-256 + RFC 3526 Pedersen commitments AND, when enabled,
+        post-quantum `SHA3-256` bindings, `Ajtai SIS` lattice homomorphic sums, and
+        `ML-DSA` lattice signatures across participating clients.
         Returns `(all_valid, tampered_client_ids)`.
         """
+        self.last_pqc_commitments_verified = False
+        self.last_pqc_signatures_verified = False
         if not client_telemetry:
             return True, []
 
@@ -116,6 +143,12 @@ class CentralFederatedServer:
         homomorphic_cs: List[int] = []
         sum_norm = 0.0
         sum_blinding = 0
+
+        ajtai_cs: List[List[int]] = []
+        ajtai_sum_norm = 0.0
+        ajtai_sum_blinding: Optional[np.ndarray] = None
+        any_pqc_sig_checked = False
+        all_pqc_sigs_ok = True
 
         telemetry_by_cid = {t["client_id"]: t for t in client_telemetry}
         for cid, update in client_updates.items():
@@ -127,23 +160,50 @@ class CentralFederatedServer:
                 math.sqrt(sum(torch.sum(v ** 2).item() for v in update.values() if v.is_floating_point())),
                 6,
             )
+            norm_vec = np.array([actual_norm], dtype=np.float64)
             ok = self.pedersen_engine.verify(
-                np.array([actual_norm], dtype=np.float64),
+                norm_vec,
                 t["commitment_hash"],
                 t["blinding_factor"],
             )
+
+            # Post-Quantum SHA3-256 sponge binding + ML-DSA client signature checks
+            if ok and t.get("sha3_commitment") and t.get("sha3_blinding"):
+                ok = self.pedersen_engine.verify_sha3(norm_vec, t["sha3_commitment"], t["sha3_blinding"])
+                if ok and t.get("pqc_signature") and t.get("pqc_public_key"):
+                    any_pqc_sig_checked = True
+                    sig_msg = f"{cid}:{actual_norm:.6f}:{t['sha3_commitment']}".encode("utf-8")
+                    sig_ok = MLDSASignatureEngine.verify(sig_msg, t["pqc_signature"], t["pqc_public_key"])
+                    if not sig_ok:
+                        ok = False
+                        all_pqc_sigs_ok = False
+
             if not ok:
                 tampered.append(cid)
-            elif t.get("homomorphic_commitment") is not None and t.get("homomorphic_blinding") is not None:
+                continue
+
+            if t.get("homomorphic_commitment") is not None and t.get("homomorphic_blinding") is not None:
                 homomorphic_cs.append(int(t["homomorphic_commitment"]))
                 sum_norm += actual_norm
                 sum_blinding += int(t["homomorphic_blinding"])
+
+            if t.get("ajtai_commitment") is not None and t.get("ajtai_blinding") is not None:
+                ajtai_cs.append(t["ajtai_commitment"])
+                ajtai_sum_norm += actual_norm
+                r_arr = np.asarray(t["ajtai_blinding"], dtype=np.int64)
+                ajtai_sum_blinding = r_arr if ajtai_sum_blinding is None else (ajtai_sum_blinding + r_arr)
 
         homomorphic_ok = True
         if homomorphic_cs:
             homomorphic_ok = self.pedersen_engine.verify_homomorphic_sum(homomorphic_cs, sum_norm, sum_blinding)
 
-        return (len(tampered) == 0 and homomorphic_ok), tampered
+        ajtai_ok = True
+        if ajtai_cs and ajtai_sum_blinding is not None:
+            ajtai_ok = self.pedersen_engine.verify_pqc_sum(ajtai_cs, ajtai_sum_norm, ajtai_sum_blinding.tolist())
+            self.last_pqc_commitments_verified = ajtai_ok
+
+        self.last_pqc_signatures_verified = any_pqc_sig_checked and all_pqc_sigs_ok
+        return (len(tampered) == 0 and homomorphic_ok and ajtai_ok), tampered
 
     def aggregate_and_evaluate(
         self,
@@ -270,9 +330,10 @@ class CentralFederatedServer:
             )
             secagg_verified = True
 
-        # Optional Paillier Homomorphic Encryption over final bias/logit vector
-        if self.paillier_enabled and self.he_engine is not None and self.he_engine._pub_key is not None:
-            float_keys = [k for k, v in aggregated_update.items() if v.is_floating_point() and v.numel() <= 64]
+        # Optional Additive Homomorphic Encryption (Post-Quantum RLWE-256 SIMD or Paillier-3072) over output head
+        if self.he_engine is not None and self.he_engine._pub_key is not None:
+            max_elems = 256 if self.he_scheme == "RLWE-256" else 64
+            float_keys = [k for k, v in aggregated_update.items() if v.is_floating_point() and v.numel() <= max_elems]
             if float_keys:
                 target_k = float_keys[-1]
                 total_s = max(1, sum(client_sample_counts[cid] for cid in active_updates.keys()))
@@ -325,6 +386,11 @@ class CentralFederatedServer:
         )
 
         # Step 5: Cryptographic Audit Block
+        active_kem_ok = bool(
+            secagg_engine.last_kem_verified
+            if (secagg_engine is not None and hasattr(secagg_engine, "last_kem_verified"))
+            else self.secagg_engine.last_kem_verified
+        )
         audit_block = None
         if self.enable_audit_log:
             audit_block = self._record_audit_block(
@@ -334,6 +400,7 @@ class CentralFederatedServer:
                 eval_metrics=eval_metrics,
                 commitments_verified=commitments_verified,
                 secagg_verified=secagg_verified,
+                pqc_kem_verified=active_kem_ok,
             )
 
         round_record = {
@@ -351,6 +418,11 @@ class CentralFederatedServer:
             "accepted_clients": list(active_updates.keys()),
             "commitments_verified": commitments_verified,
             "secagg_verified": secagg_verified,
+            "pqc_enabled": self.pqc_enabled,
+            "pqc_kem_verified": active_kem_ok,
+            "pqc_lattice_verified": self.last_pqc_commitments_verified,
+            "pqc_signatures_verified": self.last_pqc_signatures_verified,
+            "he_scheme": self.he_scheme,
             "checkpoint_path": str(ckpt_path),
             "elapsed_seconds": elapsed_time,
             "defense_strategy": self.defense_strategy,
@@ -368,6 +440,7 @@ class CentralFederatedServer:
         eval_metrics: Dict[str, Any],
         commitments_verified: bool = True,
         secagg_verified: bool = False,
+        pqc_kem_verified: bool = False,
     ) -> Dict[str, Any]:
         hasher = hashlib.sha256()
         for k, v in sorted(self.global_model.state_dict().items()):
@@ -376,7 +449,7 @@ class CentralFederatedServer:
         weights_digest = hasher.hexdigest()
 
         timestamp = datetime.now(timezone.utc).isoformat()
-        block_data = {
+        block_data: Dict[str, Any] = {
             "round": round_num,
             "timestamp": timestamp,
             "prev_block_hash": self.prev_block_hash,
@@ -386,6 +459,10 @@ class CentralFederatedServer:
             "flagged_clients": flagged_clients,
             "commitments_verified": commitments_verified,
             "secagg_verified": secagg_verified,
+            "pqc_enabled": self.pqc_enabled,
+            "pqc_kem_verified": pqc_kem_verified,
+            "pqc_signatures_verified": self.last_pqc_signatures_verified,
+            "he_scheme": self.he_scheme,
             "accuracy": eval_metrics["accuracy"],
             "f1": eval_metrics["f1"],
             "loss": eval_metrics["loss"],
@@ -394,6 +471,10 @@ class CentralFederatedServer:
         block_payload = json.dumps(block_data, sort_keys=True).encode("utf-8")
         block_hash = hashlib.sha256(block_payload).hexdigest()
         block_data["block_hash"] = block_hash
+
+        if self.pqc_enabled and self._server_pqc_sk is not None and self.server_pqc_pk is not None:
+            block_data["pqc_public_key"] = self.server_pqc_pk
+            block_data["pqc_signature"] = MLDSASignatureEngine.sign(block_hash.encode("utf-8"), self._server_pqc_sk)
 
         self.audit_log.append(block_data)
         self.prev_block_hash = block_hash
@@ -422,18 +503,33 @@ class CentralFederatedServer:
                 return False, "Audit log is empty or malformed."
 
             prev_hash = "0" * 64
+            pqc_signed_blocks = 0
             for idx, block in enumerate(chain):
                 if block.get("prev_block_hash") != prev_hash:
                     return False, f"Block #{idx + 1} prev_block_hash mismatch!"
 
                 recorded_hash = block.get("block_hash")
-                data_to_verify = {k: v for k, v in block.items() if k != "block_hash"}
+                if not recorded_hash:
+                    return False, f"Block #{idx + 1} missing block_hash!"
+
+                data_to_verify = {
+                    k: v for k, v in block.items() if k not in ("block_hash", "pqc_signature", "pqc_public_key")
+                }
                 computed_hash = hashlib.sha256(json.dumps(data_to_verify, sort_keys=True).encode("utf-8")).hexdigest()
 
                 if computed_hash != recorded_hash:
                     return False, f"Block #{idx + 1} data tampering detected! Hash mismatch."
+
+                if "pqc_signature" in block or "pqc_public_key" in block:
+                    sig = block.get("pqc_signature")
+                    pk = block.get("pqc_public_key")
+                    if not sig or not pk or not MLDSASignatureEngine.verify(recorded_hash.encode("utf-8"), sig, pk):
+                        return False, f"Block #{idx + 1} ML-DSA post-quantum signature tampering detected!"
+                    pqc_signed_blocks += 1
+
                 prev_hash = recorded_hash
 
-            return True, f"Audit chain verified successfully ({len(chain)} blocks intact)."
+            suffix = f", {pqc_signed_blocks} ML-DSA PQC-signed" if pqc_signed_blocks > 0 else ""
+            return True, f"Audit chain verified successfully ({len(chain)} blocks intact{suffix})."
         except Exception as e:
             return False, f"Verification failed: {e}"

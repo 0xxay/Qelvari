@@ -40,6 +40,8 @@ class RunExperimentRequest(BaseModel):
     sparsify: bool = False
     local_dp: bool = False
     paillier_enabled: bool = False
+    pqc_enabled: bool = True
+    lattice_he_enabled: bool = False
     enable_audit_log: bool = True
     attack_type: str = Field(default="none", pattern="^(none|model_scaling|adaptive_poisoning|label_flipping|backdoor)$")
     compromised_client_id: int = Field(default=2, ge=0, le=4)
@@ -63,6 +65,7 @@ def _read_state_payload(dataset_name: str = "unsw") -> dict:
         "accuracy": 0.9193, "precision": 0.9199, "recall": 0.9193, "f1": 0.9195,
         "fpr": 0.0758, "roc_auc": 0.9351, "backdoor_asr": 0.0, "loss": 0.3058,
         "epsilon": 40.37, "rdp_epsilon": 9.53, "dp_enabled": True, "secagg_enabled": True,
+        "pqc_enabled": True, "pqc_kem_verified": True, "pqc_signatures_verified": True, "he_scheme": "disabled",
         "commitments_verified": True, "secagg_verified": True,
         "attack_type": "none", "defense_strategy": "multi_krum",
         "flagged_clients": "None", "confusion_matrix": "[[2669, 219], [144, 1468]]",
@@ -227,6 +230,8 @@ def run_experiment_api(req: RunExperimentRequest) -> dict:
         noise_multiplier=req.noise_multiplier if use_dp else 0.0,
         secagg_enabled=req.secagg_enabled,
         paillier_enabled=req.paillier_enabled,
+        pqc_enabled=req.pqc_enabled,
+        lattice_he_enabled=req.lattice_he_enabled,
         defense_strategy=req.defense_strategy,
         attack_type=req.attack_type,
         compromised_client_id=req.compromised_client_id,

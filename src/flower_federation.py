@@ -21,6 +21,7 @@ from flwr.server.client_proxy import ClientProxy
 from .data_preprocessor import preprocess_dataset, partition_clients
 from .client import CLIENT_IDENTITIES, InstitutionalSuperNode
 from .server import CentralFederatedServer
+from .pqc import configure_hybrid_pqc_tls_context, load_grpc_tls_bundle
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -67,7 +68,7 @@ class QelvariFlowerClient(fl.client.NumPyClient):
             epochs=epochs,
             lr=lr,
         )
-        # Transmit differential update dW + cryptographic commitment metadata
+        # Transmit differential update dW + classical & post-quantum commitment/signature metadata
         metrics: Dict[str, Scalar] = {
             "client_id": int(self.node.client_id),
             "train_loss": float(telemetry["train_loss"]),
@@ -76,6 +77,10 @@ class QelvariFlowerClient(fl.client.NumPyClient):
             "rdp_epsilon": float(telemetry["rdp_epsilon"]),
             "commitment_hash": str(telemetry["commitment_hash"] or ""),
             "blinding_hex": telemetry["blinding_factor"].hex() if telemetry.get("blinding_factor") else "",
+            "sha3_commitment": str(telemetry.get("sha3_commitment") or ""),
+            "sha3_blinding_hex": telemetry["sha3_blinding"].hex() if telemetry.get("sha3_blinding") else "",
+            "pqc_sig_json": json.dumps(telemetry["pqc_signature"]) if telemetry.get("pqc_signature") else "",
+            "pqc_pk_json": json.dumps(telemetry["pqc_public_key"]) if telemetry.get("pqc_public_key") else "",
         }
         return _state_dict_to_ndarrays(update_dict, self.param_keys), int(self.node.num_samples), metrics
 
@@ -134,6 +139,9 @@ class QelvariByzantineStrategy(fl.server.strategy.FedAvg):
             client_updates[cid] = _ndarrays_to_state_dict(arrays, ref_weights, self.param_keys)
             sample_counts[cid] = int(fit_res.num_examples)
             blinding_hex = str(m.get("blinding_hex", ""))
+            sha3_blinding_hex = str(m.get("sha3_blinding_hex", ""))
+            pqc_sig_raw = str(m.get("pqc_sig_json", ""))
+            pqc_pk_raw = str(m.get("pqc_pk_json", ""))
             telemetry_list.append({
                 "client_id": cid,
                 "epsilon": float(m.get("epsilon", 0.0)),
@@ -142,6 +150,12 @@ class QelvariByzantineStrategy(fl.server.strategy.FedAvg):
                 "blinding_factor": bytes.fromhex(blinding_hex) if blinding_hex else None,
                 "homomorphic_commitment": None,
                 "homomorphic_blinding": None,
+                "sha3_commitment": str(m.get("sha3_commitment", "")) or None,
+                "sha3_blinding": bytes.fromhex(sha3_blinding_hex) if sha3_blinding_hex else None,
+                "ajtai_commitment": None,
+                "ajtai_blinding": None,
+                "pqc_signature": json.loads(pqc_sig_raw) if pqc_sig_raw else None,
+                "pqc_public_key": json.loads(pqc_pk_raw) if pqc_pk_raw else None,
             })
 
         round_res = self.central_server.aggregate_and_evaluate(
@@ -204,6 +218,10 @@ def run_server(
     num_rounds: int = 3,
     min_clients: int = 5,
     non_iid: bool = False,
+    pqc_enabled: bool = True,
+    root_cert: Optional[Path] = None,
+    cert_chain: Optional[Path] = None,
+    private_key: Optional[Path] = None,
 ):
     input_dim, _ = preprocess_dataset(dataset_name)
     partition_clients(dataset_name=dataset_name, num_clients=min_clients, non_iid=non_iid)
@@ -213,17 +231,26 @@ def run_server(
         input_dim=input_dim,
         model_type=model_type,
         defense_strategy=defense_strategy,
+        pqc_enabled=pqc_enabled,
         num_clients=min_clients,
     )
     strategy = QelvariByzantineStrategy(
         central_server=central_server,
         min_clients=min_clients,
     )
-    print(f"[Flower gRPC Server] Listening on {address} for {min_clients} sovereign SuperNodes...")
+    _, tls_policy = configure_hybrid_pqc_tls_context(
+        cafile=root_cert, certfile=cert_chain, keyfile=private_key
+    )
+    tls_bundle = load_grpc_tls_bundle(root_cert=root_cert, cert_chain=cert_chain, private_key=private_key)
+    print(
+        f"[Flower gRPC Server] Listening on {address} for {min_clients} sovereign SuperNodes "
+        f"(PQC={pqc_enabled}, Transport={tls_policy}, mTLS={'enabled' if tls_bundle else 'plaintext-local'})..."
+    )
     fl.server.start_server(
         server_address=address,
         config=fl.server.ServerConfig(num_rounds=num_rounds),
         strategy=strategy,
+        certificates=tls_bundle,
     )
 
 
@@ -233,7 +260,9 @@ def run_client(
     dataset_name: str = "unsw",
     model_type: str = "resnet",
     dp_enabled: bool = True,
+    pqc_enabled: bool = True,
     attack_type: str = "none",
+    root_cert: Optional[Path] = None,
     retries: int = 15,
 ):
     proc_meta = ROOT_DIR / "data" / "processed" / dataset_name.lower() / "metadata.json"
@@ -254,17 +283,23 @@ def run_client(
         input_dim=input_dim,
         model_type=model_type,
         dp_enabled=dp_enabled,
+        pqc_enabled=pqc_enabled,
     )
     if attack_type != "none":
         node.is_compromised = True
         node.attack_type = attack_type
     node.load_data()
 
+    root_bytes = Path(root_cert).read_bytes() if (root_cert and Path(root_cert).exists()) else None
     client = QelvariFlowerClient(node=node)
     for attempt in range(1, retries + 1):
         try:
-            print(f"[Flower SuperNode {client_id} - {node.name}] Connecting to {server_address} (attempt {attempt})...")
-            fl.client.start_client(server_address=server_address, client=client.to_client())
+            print(f"[Flower SuperNode {client_id} - {node.name}] Connecting to {server_address} (attempt {attempt}, PQC={pqc_enabled})...")
+            fl.client.start_client(
+                server_address=server_address,
+                client=client.to_client(),
+                root_certificates=root_bytes,
+            )
             break
         except Exception as exc:
             if attempt == retries:
@@ -285,6 +320,10 @@ if __name__ == "__main__":
     parser.add_argument("--min_clients", type=int, default=5)
     parser.add_argument("--attack", type=str, default="none")
     parser.add_argument("--no_dp", action="store_true")
+    parser.add_argument("--no_pqc", action="store_true")
+    parser.add_argument("--root_cert", type=Path, default=None, help="Root CA PEM path for TLS 1.3 / hybrid PQC gRPC")
+    parser.add_argument("--cert_chain", type=Path, default=None, help="Server certificate chain PEM path")
+    parser.add_argument("--private_key", type=Path, default=None, help="Server private key PEM path")
     args = parser.parse_args()
 
     if args.role == "server":
@@ -295,6 +334,10 @@ if __name__ == "__main__":
             defense_strategy=args.defense,
             num_rounds=args.rounds,
             min_clients=args.min_clients,
+            pqc_enabled=not args.no_pqc,
+            root_cert=args.root_cert,
+            cert_chain=args.cert_chain,
+            private_key=args.private_key,
         )
     else:
         run_client(
@@ -303,5 +346,7 @@ if __name__ == "__main__":
             dataset_name=args.dataset,
             model_type=args.model,
             dp_enabled=not args.no_dp,
+            pqc_enabled=not args.no_pqc,
             attack_type=args.attack,
+            root_cert=args.root_cert,
         )

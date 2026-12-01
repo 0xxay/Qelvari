@@ -436,10 +436,11 @@ with st.expander("Experiment Configuration Panel", expanded=False):
         clipping_norm = st.slider("Clipping Norm (C)", 0.5, 5.0, 1.0, 0.5) if dp_toggle else 1.0
         noise_multiplier = st.slider("Gaussian Noise (sigma)", 0.50, 2.00, 0.65, 0.05) if dp_toggle else 0.0
         secagg_toggle = st.checkbox("Drop-Resilient SecAgg+", value=True)
+        pqc_toggle = st.checkbox("Post-Quantum Suite (ML-KEM + ML-DSA + SIS)", value=True)
         sparsify_toggle = st.checkbox("Top-k Sparsify (Energy-Conserving)", value=False)
         local_dp_toggle = st.checkbox("Local DP (Label Randomized Resp.)", value=False)
-        paillier_toggle = st.checkbox("Paillier HE (Head Ciphertext)", value=False)
-        audit_toggle = st.checkbox("SHA-256 + Pedersen Audit", value=True)
+        paillier_toggle = st.checkbox("RLWE-256 Lattice HE (Head Ciphertext)", value=False)
+        audit_toggle = st.checkbox("ML-DSA Signed SHA-256 + SIS Audit", value=True)
 
     with ctrl_col3:
         st.markdown("**Adversarial Attack**")
@@ -519,6 +520,8 @@ if run_btn:
             noise_multiplier=noise_multiplier,
             secagg_enabled=secagg_toggle,
             paillier_enabled=paillier_toggle,
+            pqc_enabled=pqc_toggle,
+            lattice_he_enabled=paillier_toggle and pqc_toggle,
             defense_strategy=selected_defense,
             attack_type=selected_attack,
             compromised_client_id=compromised_cid,

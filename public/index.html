@@ -887,9 +887,10 @@
                 <input type="range" id="cfg-sigma" min="0.50" max="1.50" step="0.05" value="0.65" oninput="document.getElementById('lbl-sigma').textContent=this.value" />
               </div>
               <label class="toggle-row"><span>Drop-Resilient SecAgg+</span><input type="checkbox" id="cfg-secagg" checked /></label>
+              <label class="toggle-row"><span>Post-Quantum Suite (ML-KEM · ML-DSA · SIS)</span><input type="checkbox" id="cfg-pqc" checked /></label>
+              <label class="toggle-row"><span>RLWE-256 Lattice HE (Output Head)</span><input type="checkbox" id="cfg-paillier" /></label>
               <label class="toggle-row"><span>Energy-Conserving Top-k (5%)</span><input type="checkbox" id="cfg-sparsify" /></label>
               <label class="toggle-row"><span>Local DP (Label Perturbation)</span><input type="checkbox" id="cfg-ldp" /></label>
-              <label class="toggle-row"><span>Paillier HE (Output Head)</span><input type="checkbox" id="cfg-paillier" /></label>
             </div>
 
             <div class="wb-col">
@@ -1180,8 +1181,8 @@
             <p>Bounds individual record sensitivity via <code>GradSampleModule</code> per-sample gradient clipping and composes Poisson-subsampled Gaussian Rényi orders α ∈ [1.25, 128] at δ = 10⁻⁵, paired with Warner Randomized Response Local DP and Laplace MIA logit defense.</p>
           </div>
           <div class="panel">
-            <h3>Drop-Resilient SecAgg+ &amp; RFC 3526 Pedersen Commitments</h3>
-            <p>Silo pairs inject zero-sum masks (<code>+s_ij</code>, <code>-s_ij</code>). When Byzantine consensus drops an outlier node, surviving peers cancel only disconnected shares while verifying 1536-bit discrete-log homomorphic commitments (<code>C = g^v h^r mod p</code>) and optional 1024-bit Paillier HE.</p>
+            <h3>Post-Quantum SecAgg+ (ML-KEM-768 · Ajtai SIS · ML-DSA)</h3>
+            <p>Silo pairs negotiate 256-bit zero-sum mask seeds via Module-LWE IND-CCA2 key encapsulation (<code>ML-KEM-768</code> + <code>SHAKE-256</code>), bind update norms with <code>SHA3-256</code> + Ajtai <code>SIS</code> lattice commitments, encrypt heads via <code>RLWE-256</code> SIMD HE, and sign audit blocks with <code>ML-DSA</code> lattice signatures.</p>
           </div>
           <div class="panel">
             <h3>UNSW-NB15 Flow Schema (42 Features · 10 Classes)</h3>
@@ -1234,8 +1235,8 @@
               <tr><td><strong>Raw Telemetry Movement</strong></td><td>Uploaded to vendor cloud</td><td>Manual indicator lists</td><td>0 bytes (central scaler leak)</td><td><strong>0 bytes (Additive Silo Sufficient Stats)</strong></td></tr>
               <tr><td><strong>Formal Differential Privacy</strong></td><td>Vendor policy trust</td><td>Manual redaction</td><td>Vulnerable to DLG inversion</td><td><strong>Opacus Per-Sample RDP + Energy-Conserving Top-k</strong></td></tr>
               <tr><td><strong>Byzantine Poisoning Resilience</strong></td><td>Central vendor rules</td><td>None</td><td>0% (1 rogue silo breaks model)</td><td><strong>Head-Aware Multi-Krum, FLAME, FLTrust &amp; Reputation</strong></td></tr>
-              <tr><td><strong>Verifiable Secure Aggregation</strong></td><td>Not applicable</td><td>Not applicable</td><td>Mask failure if node dropped</td><td><strong>Homomorphic Pedersen + Drop-Resilient SecAgg+</strong></td></tr>
-              <tr><td><strong>Forensic Auditability</strong></td><td>Proprietary vendor logs</td><td>Static advisories</td><td>None</td><td><strong>SHA-256 Merkle Chain + Live .pt SOC Scanner</strong></td></tr>
+              <tr><td><strong>Verifiable Secure Aggregation</strong></td><td>Not applicable</td><td>Not applicable</td><td>Mask failure if node dropped</td><td><strong>ML-KEM-768 SecAgg+ · Ajtai SIS + RLWE-256 HE</strong></td></tr>
+              <tr><td><strong>Forensic Auditability</strong></td><td>Proprietary vendor logs</td><td>Static advisories</td><td>None</td><td><strong>ML-DSA Signed SHA-256 Chain + Live .pt SOC Scanner</strong></td></tr>
             </tbody>
           </table>
         </div>
@@ -1480,7 +1481,7 @@
               Flows: <span>${Number(s.samples).toLocaleString()}</span> (${Number(s.attack).toLocaleString()} atk)<br/>
               Backbone: <span>${modelTxt}</span><br/>
               Privacy: <span>${dpOn ? `Opacus C=${clipVal}` : 'Standard SGD'}</span><br/>
-              Channel: <span>${secOn ? 'SecAgg+ · Pedersen' : 'Direct'}</span>
+              Channel: <span>${secOn ? (L.pqc_enabled !== false ? 'ML-KEM SecAgg+ · SIS' : 'SecAgg+ · Pedersen') : 'Direct'}</span>
             </div>
           </div>
           <div class="node-foot">${footHtml}</div>
@@ -1548,14 +1549,15 @@
         alertEl.innerHTML = `
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" style="flex-shrink:0; margin-top:2px;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
           <div>
-            <h3 style="color:var(--accent);">Byzantine Consensus Verified</h3>
-            <p>All 5 participating institutional silos passed SHA-256 binding and RFC 3526 discrete-log homomorphic Pedersen verification (Global Accuracy: <strong>${pct(L.accuracy)}</strong>).</p>
+            <h3 style="color:var(--accent);">Byzantine &amp; Post-Quantum Consensus Verified</h3>
+            <p>All 5 participating institutional silos passed SHA3-256, Ajtai SIS lattice homomorphic sum, and ML-DSA signature verification (Global Accuracy: <strong>${pct(L.accuracy)}</strong>).</p>
           </div>`;
       }
 
       const lb = led.latest_block || {};
+      const pqcTag = lb.pqc_signature ? 'Verified (ML-DSA-LATTICE)' : (lb.pqc_enabled ? 'Enabled' : 'Classical');
       document.getElementById('ledger-code').textContent = lb.block_hash
-        ? `Chain Height         : ${led.height} blocks (${led.message})\nCommitments Verified : ${lb.commitments_verified ?? true}   |   SecAgg+ Unmasked : ${lb.secagg_verified ?? true}\nLatest Block SHA-256 : ${lb.block_hash}\nParent Block SHA-256 : ${lb.prev_block_hash}`
+        ? `Chain Height         : ${led.height} blocks (${led.message})\nCommitments Verified : ${lb.commitments_verified ?? true}   |   SecAgg+ Unmasked : ${lb.secagg_verified ?? true}   |   PQC Signature : ${pqcTag}\nLatest Block SHA-256 : ${lb.block_hash}\nParent Block SHA-256 : ${lb.prev_block_hash}`
         : (led.message || 'No audit chain blocks recorded yet.');
 
       document.getElementById('def-matrix-body').innerHTML = `
@@ -1604,9 +1606,11 @@
           clipping_norm: Number(document.getElementById('cfg-clip').value),
           noise_multiplier: Number(document.getElementById('cfg-sigma').value),
           secagg_enabled: document.getElementById('cfg-secagg').checked,
+          pqc_enabled: document.getElementById('cfg-pqc').checked,
           sparsify: document.getElementById('cfg-sparsify').checked,
           local_dp: document.getElementById('cfg-ldp').checked,
           paillier_enabled: document.getElementById('cfg-paillier').checked,
+          lattice_he_enabled: document.getElementById('cfg-paillier').checked && document.getElementById('cfg-pqc').checked,
           enable_audit_log: true,
           attack_type: document.getElementById('cfg-attack').value,
           compromised_client_id: Number(document.getElementById('cfg-badcid').value),

@@ -43,8 +43,8 @@ Participating organizations collaboratively train deep neural intrusion detector
    - Encodes protocol categories against public RFC/IANA vocabularies and computes global feature standardization strictly from additive per-silo sufficient statistics $(N_k, \sum x, \sum x^2)$ with zero raw cross-silo data leakage. Automatically ingests real UNSW-NB15 / CICIDS2017 CSVs placed in `data/raw/`.
 3. **True Per-Sample DP-SGD & Tight Rényi Accounting (`src/privacy.py`):**
    - Powered by **Opacus `PrivacyEngine`** per-sample gradient clipping and Poisson-subsampled Gaussian Rényi DP ($\varepsilon_{\text{RDP}}$ at $\delta = 10^{-5}$), **Energy-Preserving Top-k Sparsification** against DLG inversion, **Warner's Randomized Response** Local DP, and **Laplace MIA** logit defense.
-4. **Drop-Resilient `SecAgg+` & Verifiable Commitments (`src/privacy.py`, `src/server.py`):**
-   - Pairwise zero-sum masking with surviving-peer share cancellation when Byzantine nodes are rejected, paired with **SHA-256 binding + RFC 3526 discrete-log homomorphic Pedersen commitments** ($g^v h^r \bmod p$) and optional **Paillier Homomorphic Encryption (`phe`)**.
+4. **Post-Quantum `SecAgg+`, Lattice HE & Verifiable Commitments (`src/pqc.py`, `src/privacy.py`, `src/server.py`):**
+   - Pairwise zero-sum masking negotiated via **Module-LWE IND-CCA2 `ML-KEM-768` (`SHAKE-256`)** with surviving-peer share cancellation, **SHA3-256 + Ajtai `SIS` lattice homomorphic commitments** (plus RFC 3526 Pedersen), **`RLWE-256` SIMD Lattice Homomorphic Encryption** (and 3072-bit Paillier fallback), and **`ML-DSA` lattice-signed** SHA-256 audit chains.
 5. **Head-Aware Byzantine Defense Suite (`src/defenses.py`, `src/attacks.py`):**
    - Defends against **Model Scaling (`-25x`)**, **Stealth Adaptive Norm-Bounded Poisoning**, **Data Poisoning (Label Flipping)**, and **Targeted Backdoor Triggers** (with live Backdoor ASR measurement) using `Multi-Krum`, `FLAME`, `Cosine/FLTrust`, `Reputation EMA`, `Norm + Head Guard`, `Adaptive Clip`, `Coordinate Median`, and `Trimmed Mean`.
 6. **Real Flower gRPC Multi-Node Execution (`src/flower_federation.py`):**
@@ -70,15 +70,17 @@ Qelvari/
 │   ├── dataset_downloader.py     # Real CSV ingestion + vectorized UNSW-NB15 & CICIDS2017 schemas
 │   ├── data_preprocessor.py      # Zero-leakage federated sufficient-statistics transformer
 │   ├── models.py                 # MLP, 1D ResNet, 8-Token Attention, Autoencoder + .pt inference
-│   ├── privacy.py                # Opacus DP-SGD, SecAgg+, Homomorphic Pedersen, Paillier HE, LDP
+│   ├── pqc.py                    # Post-Quantum ML-KEM-768, RLWE-256 HE, Ajtai SIS, ML-DSA & TLS 1.3
+│   ├── privacy.py                # Opacus DP-SGD, SecAgg+, Lattice/Pedersen Commitments, HE, LDP
 │   ├── attacks.py                # Scaling, Adaptive Norm, Label Flipping & Backdoor + ASR
 │   ├── defenses.py               # Head-aware Multi-Krum, FLAME, Cosine, Reputation, Norm, Median
 │   ├── client.py                 # InstitutionalSuperNode edge executor
-│   ├── server.py                 # CentralFederatedServer coordinator & SHA-256 audit ledger
+│   ├── server.py                 # CentralFederatedServer coordinator & ML-DSA signed audit ledger
 │   ├── federated_runner.py       # Single-process multi-round benchmark CLI
-│   └── flower_federation.py      # Real networked Flower gRPC server & client runner
+│   └── flower_federation.py      # Real networked Flower gRPC server & client runner (TLS 1.3 / mTLS)
 ├── tests/
 │   ├── test_pipeline.py          # Dataset, model, zero-leakage scaler, SecAgg+ & defense tests
+│   ├── test_pqc_upgrades.py      # Post-Quantum ML-KEM, RLWE-256, Ajtai SIS & ML-DSA tests
 │   └── test_security_upgrades.py # Opacus RDP, Top-k energy, Pedersen, Paillier, Audit & ASR tests
 ├── Dockerfile                    # Non-root hardened container with HEALTHCHECK
 ├── docker-compose.yml            # Quick single-server + dashboard stack
