@@ -413,12 +413,15 @@ def save_model_checkpoint(
     num_classes: int = 2,
     class_names: Optional[List[str]] = None,
     metrics: Optional[Dict[str, Any]] = None,
+    checkpoint_dir: Optional[Path] = None,
 ) -> Path:
     """Persists trained federated global model + schema metadata to disk for live SOC inference."""
-    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = checkpoint_dir or CHECKPOINT_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
     base_model = _unwrap_model(model)
+    ds_clean = dataset_name.lower()
     payload = {
-        "dataset_name": dataset_name.lower(),
+        "dataset_name": ds_clean,
         "model_type": model_type.lower(),
         "input_dim": int(input_dim),
         "num_classes": int(num_classes),
@@ -426,27 +429,100 @@ def save_model_checkpoint(
         "metrics": metrics or {},
         "state_dict": {k: v.detach().cpu() for k, v in base_model.state_dict().items()},
     }
-    ckpt_path = CHECKPOINT_DIR / f"global_{dataset_name.lower()}_{model_type.lower()}.pt"
-    latest_path = CHECKPOINT_DIR / "latest_global.pt"
+    ckpt_path = target_dir / f"global_{ds_clean}_{model_type.lower()}.pt"
+    ds_latest_path = target_dir / f"latest_{ds_clean}.pt"
+    latest_path = target_dir / "latest_global.pt"
     torch.save(payload, ckpt_path)
+    torch.save(payload, ds_latest_path)
     torch.save(payload, latest_path)
     return ckpt_path
+
+
+def resolve_dataset_checkpoint(
+    dataset_name: Optional[str] = None,
+    checkpoint_dir: Optional[Path] = None,
+    expected_input_dim: Optional[int] = None,
+) -> Optional[Path]:
+    """
+    Resolves a checkpoint matching `dataset_name` (`latest_{ds}.pt` or newest `global_{ds}_*.pt`)
+    AND verifying `input_dim` compatibility against `data/processed/{ds}/metadata.json` so
+    switching datasets or synthetic unit-test checkpoints never triggers a shape mismatch.
+    """
+    search_dirs = [d for d in [checkpoint_dir, CHECKPOINT_DIR] if d is not None]
+    if dataset_name:
+        ds = dataset_name.lower()
+        req_dim = expected_input_dim
+        if req_dim is None:
+            meta_file = ROOT_DIR / "data" / "processed" / ds / "metadata.json"
+            if meta_file.exists():
+                try:
+                    req_dim = int(json.loads(meta_file.read_text(encoding="utf-8")).get("input_dim", 0)) or None
+                except Exception:
+                    req_dim = None
+
+        def _is_compatible(cand: Path) -> bool:
+            if not cand.exists():
+                return False
+            try:
+                meta = torch.load(cand, map_location="cpu", weights_only=False)
+                if str(meta.get("dataset_name", "")).lower() != ds:
+                    return False
+                if req_dim is not None and int(meta.get("input_dim", -1)) != req_dim:
+                    return False
+                return True
+            except Exception:
+                return False
+
+        for d in search_dirs:
+            p_ds = d / f"latest_{ds}.pt"
+            if _is_compatible(p_ds):
+                return p_ds
+            matches = sorted(d.glob(f"global_{ds}_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for m_path in matches:
+                if _is_compatible(m_path):
+                    return m_path
+            p_lat = d / "latest_global.pt"
+            if _is_compatible(p_lat):
+                return p_lat
+        return None
+
+    for d in search_dirs:
+        p_lat = d / "latest_global.pt"
+        if p_lat.exists():
+            return p_lat
+    return None
 
 
 def predict_flows_from_dataframe(
     df_flows,
     checkpoint_path: Optional[Path] = None,
     mia_defense_eps: Optional[float] = None,
+    dataset_name: Optional[str] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """
     Runs real-time intrusion inference on a raw or normalized DataFrame of network flows
-    using a saved federated global checkpoint and its zero-leakage preprocessor.
+    using a dataset-matched federated global checkpoint, zero-leakage preprocessor,
+    batched `Gradient x Input` Explainable AI, auto-generated mitigation rules, and
+    Population Stability Index (PSI) concept-drift telemetry.
     """
     import pandas as pd
     from .privacy import PrivacyEngineDP
+    from .soc_engine import compute_concept_drift, compute_xai_attributions, generate_mitigation_rules
 
-    target_ckpt = checkpoint_path or (CHECKPOINT_DIR / "latest_global.pt")
-    if not target_ckpt.exists():
+    target_ckpt = checkpoint_path
+    if target_ckpt is not None and target_ckpt.exists() and dataset_name:
+        try:
+            peek = torch.load(target_ckpt, map_location="cpu", weights_only=False)
+            if str(peek.get("dataset_name", "")).lower() != dataset_name.lower():
+                matched = resolve_dataset_checkpoint(dataset_name, checkpoint_dir=target_ckpt.parent)
+                if matched is not None:
+                    target_ckpt = matched
+        except Exception:
+            pass
+    elif target_ckpt is None:
+        target_ckpt = resolve_dataset_checkpoint(dataset_name) or (CHECKPOINT_DIR / "latest_global.pt")
+
+    if target_ckpt is None or not target_ckpt.exists():
         raise FileNotFoundError(f"No trained global checkpoint found at {target_ckpt}. Run an experiment first.")
 
     ckpt = torch.load(target_ckpt, map_location="cpu", weights_only=False)
@@ -485,11 +561,24 @@ def predict_flows_from_dataframe(
     top_feat_idx = np.argmax(np.abs(X_proc), axis=1)
     top_triggers = [f"{feat_names[idx]} (z={X_proc[row_i, idx]:+.2f})" for row_i, idx in enumerate(top_feat_idx)]
 
+    verdicts = ["INTRUSION" if p > 0 else "BENIGN" for p in preds]
+    pred_labels = [class_names[p] if p < len(class_names) else str(p) for p in preds]
+    xai_explanations = compute_xai_attributions(model, x_tensor, preds, feat_names, top_k=3)
+    mitigation_actions, consolidated_rules = generate_mitigation_rules(
+        df_flows, verdicts, pred_labels, attack_prob, top_triggers
+    )
+    drift_report = compute_concept_drift(X_proc, attack_prob)
+
     out_df = pd.DataFrame({
         "Flow_Index": np.arange(len(df_flows)),
-        "Verdict": ["INTRUSION" if p > 0 else "BENIGN" for p in preds],
-        "Predicted_Class": [class_names[p] if p < len(class_names) else str(p) for p in preds],
+        "Verdict": verdicts,
+        "Predicted_Class": pred_labels,
         "Threat_Confidence": np.round(attack_prob, 4),
         "Primary_Anomaly_Signal": top_triggers,
+        "XAI_Top_Attribution": xai_explanations,
+        "Mitigation_Action": mitigation_actions,
     })
-    return out_df, ckpt
+    ckpt_enriched = dict(ckpt)
+    ckpt_enriched["mitigation_rules"] = consolidated_rules
+    ckpt_enriched["concept_drift"] = drift_report
+    return out_df, ckpt_enriched

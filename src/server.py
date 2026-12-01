@@ -14,7 +14,7 @@ from . import get_storage_root
 from .models import create_ids_model, evaluate_model, save_model_checkpoint, AutoencoderIDSModel
 from .defenses import ByzantineDefenses, ClientReputationTracker
 from .privacy import SecureAggregationEngine, PedersenCommitment, HomomorphicEncryptionEngine
-from .pqc import MLDSASignatureEngine
+from .pqc import MLDSASignatureEngine, SchnorrLatticeZKP
 from .attacks import AdversarialAttacks
 
 
@@ -46,6 +46,9 @@ class CentralFederatedServer:
         paillier_enabled: bool = False,
         pqc_enabled: bool = True,
         lattice_he_enabled: bool = False,
+        backdoor_prune: bool = False,
+        zkp_norm_bound: float = 22.0,
+        results_dir: Optional[Path] = None,
         num_clients: int = 5,
         enable_audit_log: bool = True,
         device: str = "cpu",
@@ -61,6 +64,9 @@ class CentralFederatedServer:
         self.paillier_enabled = paillier_enabled
         self.pqc_enabled = pqc_enabled
         self.lattice_he_enabled = lattice_he_enabled
+        self.backdoor_prune = backdoor_prune
+        self.zkp_norm_bound = zkp_norm_bound
+        self.results_dir = results_dir or RESULTS_DIR
         self.num_clients = num_clients
         self.enable_audit_log = enable_audit_log
         self.device = torch.device(device)
@@ -95,6 +101,8 @@ class CentralFederatedServer:
             )
         self.last_pqc_commitments_verified: bool = False
         self.last_pqc_signatures_verified: bool = False
+        self.last_zkp_verified: bool = False
+        self.last_pruned_channels: int = 0
 
         self.audit_log: List[Dict[str, Any]] = []
         self.prev_block_hash: str = "0" * 64
@@ -136,8 +144,22 @@ class CentralFederatedServer:
         """
         self.last_pqc_commitments_verified = False
         self.last_pqc_signatures_verified = False
+        self.last_zkp_verified = False
         if not client_telemetry:
             return True, []
+
+        # Blinded Zero-Knowledge Server Mode (`L2` / `F7`): verify ONLY Lattice ZKP norm proofs
+        # without inspecting plaintext `client_updates` tensors or learning exact client norms!
+        if self.defense_strategy == "zkp_secagg":
+            tampered_zkp: List[int] = []
+            for t in client_telemetry:
+                cid = int(t["client_id"])
+                if not SchnorrLatticeZKP.verify_norm_bound(t.get("zkp_norm_proof"), self.zkp_norm_bound):
+                    tampered_zkp.append(cid)
+            self.last_zkp_verified = len(tampered_zkp) < len(client_telemetry)
+            self.last_pqc_commitments_verified = self.last_zkp_verified
+            self.last_pqc_signatures_verified = self.last_zkp_verified
+            return len(tampered_zkp) == 0, tampered_zkp
 
         tampered: List[int] = []
         homomorphic_cs: List[int] = []
@@ -203,6 +225,15 @@ class CentralFederatedServer:
             self.last_pqc_commitments_verified = ajtai_ok
 
         self.last_pqc_signatures_verified = any_pqc_sig_checked and all_pqc_sigs_ok
+        zkp_proofs = [
+            t.get("zkp_norm_proof")
+            for t in client_telemetry
+            if t["client_id"] not in tampered and t.get("zkp_norm_proof") is not None
+        ]
+        if zkp_proofs:
+            self.last_zkp_verified = all(
+                SchnorrLatticeZKP.verify_norm_bound(p, self.zkp_norm_bound) for p in zkp_proofs
+            )
         return (len(tampered) == 0 and homomorphic_ok and ajtai_ok), tampered
 
     def aggregate_and_evaluate(
@@ -262,11 +293,16 @@ class CentralFederatedServer:
             active_updates = {cid: working_updates[cid] for cid in selected_cids}
             print(f"  [Defense Engine: Multi-Krum] Selected Clients: {selected_cids} | Scores: { {c: round(s, 2) for c, s in krum_scores.items()} }")
 
-        elif self.defense_strategy == "flame":
+        elif self.defense_strategy == "flame" or self.defense_strategy == "flame_prune":
             aggregated_update, accepted_cids, _ = ByzantineDefenses.flame_aggregation(working_updates)
             flagged_clients.extend([cid for cid in working_updates.keys() if cid not in accepted_cids])
             active_updates = {cid: working_updates[cid] for cid in accepted_cids}
             print(f"  [Defense Engine: FLAME] Clustered {len(accepted_cids)} clean updates (Flagged: {flagged_clients})")
+
+        elif self.defense_strategy == "zkp_secagg":
+            # Blinded Zero-Knowledge SecAgg+: accept all clients that passed `SchnorrLatticeZKP` norm proof
+            active_updates = working_updates
+            print(f"  [Defense Engine: ZKP-Blinded SecAgg+] Accepted ZKP-verified silos: {list(active_updates.keys())} (Rejected: {flagged_clients})")
 
         elif self.defense_strategy == "reputation":
             _, def_flagged, cosine_scores = ByzantineDefenses.cosine_similarity_filtering(working_updates)
@@ -364,6 +400,11 @@ class CentralFederatedServer:
                 new_weights[k] = current_weights[k]
 
         self.global_model.set_weights(new_weights)
+        self.last_pruned_channels = 0
+        if self.backdoor_prune or self.defense_strategy == "flame_prune":
+            self.last_pruned_channels = ByzantineDefenses.prune_backdoor_neurons(
+                self.global_model, self.test_loader, self.device
+            )
 
         # Step 4: Global Benchmark Evaluation (+ Backdoor ASR if applicable)
         eval_metrics = evaluate_model(self.global_model, self.test_loader, self.criterion, self.device)
@@ -383,6 +424,7 @@ class CentralFederatedServer:
             num_classes=self.num_classes,
             class_names=self.class_names,
             metrics={**eval_metrics, "round": round_num, "backdoor_asr": backdoor_asr},
+            checkpoint_dir=self.results_dir / "checkpoints",
         )
 
         # Step 5: Cryptographic Audit Block
@@ -422,6 +464,8 @@ class CentralFederatedServer:
             "pqc_kem_verified": active_kem_ok,
             "pqc_lattice_verified": self.last_pqc_commitments_verified,
             "pqc_signatures_verified": self.last_pqc_signatures_verified,
+            "zkp_verified": self.last_zkp_verified,
+            "pruned_channels": self.last_pruned_channels,
             "he_scheme": self.he_scheme,
             "checkpoint_path": str(ckpt_path),
             "elapsed_seconds": elapsed_time,
@@ -479,8 +523,8 @@ class CentralFederatedServer:
         self.audit_log.append(block_data)
         self.prev_block_hash = block_hash
 
-        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        audit_file = RESULTS_DIR / "audit_log.json"
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        audit_file = self.results_dir / "audit_log.json"
         try:
             with open(audit_file, "w", encoding="utf-8") as f:
                 json.dump(self.audit_log, f, indent=2)

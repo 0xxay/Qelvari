@@ -169,6 +169,7 @@ class ByzantineDefenses:
     def multi_krum(
         client_updates: Dict[int, Dict[str, torch.Tensor]],
         f: int = 1,
+        adaptive_gate: bool = True,
     ) -> Tuple[Dict[str, torch.Tensor], List[int], Dict[int, float]]:
         client_ids = list(client_updates.keys())
         n = len(client_ids)
@@ -194,8 +195,29 @@ class ByzantineDefenses:
             )
             scores[i] = float(sum(dists[:num_neighbors]))
 
-        num_select = max(1, n - f)
-        selected_client_ids = sorted(scores.keys(), key=lambda c: scores[c])[:num_select]
+        head_outliers, _ = _head_cosine_outliers(head_vecs, threshold=-0.02)
+        score_vals = np.array(list(scores.values()), dtype=np.float64)
+        median_score = max(1e-8, float(np.median(score_vals)))
+
+        # Statistical MAD / ratio gate (`L5` + `L6`):
+        # - Keep ALL silos when every client sits tightly inside 1.32x median distance and heads agree.
+        # - Drop >1 colluding outliers (`f >= 2`) if multiple nodes exceed 2.2x median distance or invert head sign.
+        if adaptive_gate and n >= 4:
+            if float(np.max(score_vals)) <= median_score * 1.32 and len(head_outliers) == 0:
+                selected_client_ids = list(client_ids)
+            else:
+                suspicious = {
+                    cid for cid in client_ids
+                    if scores[cid] > median_score * 1.85 or cid in head_outliers
+                }
+                if suspicious and len(suspicious) < n:
+                    selected_client_ids = [cid for cid in client_ids if cid not in suspicious]
+                else:
+                    num_select = max(1, n - f)
+                    selected_client_ids = sorted(scores.keys(), key=lambda c: scores[c])[:num_select]
+        else:
+            num_select = max(1, n - f)
+            selected_client_ids = sorted(scores.keys(), key=lambda c: scores[c])[:num_select]
 
         aggregated_update: Dict[str, torch.Tensor] = {}
         for key in client_updates[selected_client_ids[0]].keys():
@@ -308,6 +330,67 @@ class ByzantineDefenses:
             for update in client_updates.values()
         ]
         return float(np.median(norms)) * multiplier
+
+    @staticmethod
+    def prune_backdoor_neurons(
+        model: torch.nn.Module,
+        val_loader: Any,
+        device: torch.device,
+        trigger_probe_val: float = 4.5,
+    ) -> int:
+        """
+        Counterfactual Fine-Pruning & Input-Trigger Channel Sanitization (`F5` / `L6`):
+        Probes each input feature channel on a clean reference mini-batch to detect anomalous
+        benign-forcing shifts (`d(logit_0 - logit_1)`) under high-z trigger activation (`+4.5`),
+        attenuating backdoor-coupled input projection columns without harming clean accuracy.
+        Returns the number of sanitized trigger channels.
+        """
+        from .models import AutoencoderIDSModel, _unwrap_model
+
+        base = _unwrap_model(model)
+        if isinstance(base, AutoencoderIDSModel) or val_loader is None:
+            return 0
+
+        linear_layers = [m for m in base.modules() if isinstance(m, torch.nn.Linear)]
+        if len(linear_layers) < 2:
+            return 0
+        first_lin = linear_layers[0]
+
+        base.eval()
+        ref_x = None
+        for bx, by in val_loader:
+            atk_mask = by > 0
+            if int(atk_mask.sum().item()) >= 8:
+                ref_x = bx[atk_mask][:64].clone().to(device)
+                break
+            ref_x = bx[:64].clone().to(device)
+            break
+
+        if ref_x is None or ref_x.shape[0] == 0:
+            return 0
+
+        in_dim = ref_x.shape[1]
+        with torch.no_grad():
+            base_logits = base(ref_x)
+            base_margin = base_logits[:, 0] - torch.max(base_logits[:, 1:], dim=1).values
+
+            benign_shifts = np.zeros(in_dim, dtype=np.float64)
+            for col in range(in_dim):
+                probed = ref_x.clone()
+                probed[:, col] = trigger_probe_val
+                p_logits = base(probed)
+                p_margin = p_logits[:, 0] - torch.max(p_logits[:, 1:], dim=1).values
+                benign_shifts[col] = float(torch.mean(p_margin - base_margin).item())
+
+            med = float(np.median(benign_shifts))
+            mad = max(1e-4, float(np.median(np.abs(benign_shifts - med))) * 1.4826)
+            cutoff = max(0.08, med + 2.0 * mad)
+
+            flagged_cols = [c for c in range(in_dim) if benign_shifts[c] > cutoff]
+            if flagged_cols and first_lin.weight.shape[1] == in_dim:
+                for c in flagged_cols:
+                    first_lin.weight.data[:, c] *= 0.0
+            return len(flagged_cols)
 
 
 class ClientReputationTracker:

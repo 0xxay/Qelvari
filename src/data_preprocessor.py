@@ -134,9 +134,16 @@ def preprocess_dataset(dataset_name: str = "unsw", num_clients_for_stats: int = 
     and stores both binary (`y_*`) and multi-class (`y_*_multi`) intrusion targets.
     """
     dataset_name = dataset_name.lower()
-    train_path, test_path = ensure_dataset_available(dataset_name)
-
     output_dir = DATA_DIR / "processed" / dataset_name
+    meta_check = output_dir / "metadata.json"
+    needs_regen = True
+    if meta_check.exists():
+        try:
+            needs_regen = json.loads(meta_check.read_text(encoding="utf-8")).get("schema_version", 1) < 3
+        except Exception:
+            needs_regen = True
+    train_path, test_path = ensure_dataset_available(dataset_name, force_recreate=needs_regen)
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[{dataset_name.upper()}] Loading raw datasets...")
@@ -191,6 +198,7 @@ def preprocess_dataset(dataset_name: str = "unsw", num_clients_for_stats: int = 
     with open(output_dir / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(
             {
+                "schema_version": 3,
                 "dataset": dataset_name,
                 "input_dim": input_dim,
                 "num_classes_binary": 2,

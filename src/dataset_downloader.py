@@ -119,8 +119,14 @@ def generate_synthetic_unsw_nb15(num_samples: int = 15000, random_state: int = 4
     is_benign = app == 0
     is_dos = (app == 1) & (attack_cats == "DoS")
     is_recon = (app == 1) & (attack_cats == "Reconnaissance")
-    is_exp = (app == 1) & np.isin(attack_cats, ["Exploits", "Backdoors"])
-    is_other = (app == 1) & ~(is_dos | is_recon | is_exp)
+    is_exp = (app == 1) & (attack_cats == "Exploits")
+    is_backdoor_cat = (app == 1) & (attack_cats == "Backdoors")
+    is_fuzzer = (app == 1) & (attack_cats == "Fuzzers")
+    is_analysis = (app == 1) & (attack_cats == "Analysis")
+    is_generic = (app == 1) & (attack_cats == "Generic")
+    is_shellcode = (app == 1) & (attack_cats == "Shellcode")
+    is_worms = (app == 1) & (attack_cats == "Worms")
+    is_other = is_fuzzer | is_analysis | is_generic | is_shellcode | is_worms
 
     dur = np.zeros(num_samples, dtype=np.float64)
     spkts = np.zeros(num_samples, dtype=np.int64)
@@ -264,37 +270,97 @@ def generate_synthetic_unsw_nb15(num_samples: int = 15000, random_state: int = 4
         ct_srv_dst[is_exp] = rng.integers(4, 16, ne)
         ct_state_ttl[is_exp] = rng.choice([0, 1], size=ne, p=[0.7, 0.3])
 
-    # Other attack families (Fuzzers, Analysis, Generic, Shellcode, Worms)
+    # Distinct subtype signatures for Backdoors, Fuzzers, Analysis, Generic, Shellcode, Worms
+    nbk = int(is_backdoor_cat.sum())
+    if nbk > 0:
+        dur[is_backdoor_cat] = rng.exponential(9.5, nbk) + 3.0
+        protos[is_backdoor_cat] = "tcp"
+        services[is_backdoor_cat] = "ftp"
+        states[is_backdoor_cat] = "CON"
+        spkts[is_backdoor_cat] = rng.integers(18, 35, nbk)
+        dpkts[is_backdoor_cat] = rng.integers(15, 30, nbk)
+        sbytes[is_backdoor_cat] = spkts[is_backdoor_cat] * rng.integers(220, 420, nbk)
+        dbytes[is_backdoor_cat] = dpkts[is_backdoor_cat] * rng.integers(350, 700, nbk)
+        rate[is_backdoor_cat] = rng.uniform(6.0, 22.0, nbk)
+        sttl[is_backdoor_cat] = 254
+        dttl[is_backdoor_cat] = 252
+        sload[is_backdoor_cat] = rng.uniform(1.2e4, 4.5e4, nbk)
+        dload[is_backdoor_cat] = rng.uniform(2.0e4, 7.5e4, nbk)
+        swin[is_backdoor_cat] = 255
+        dwin[is_backdoor_cat] = 255
+        trans_depth[is_backdoor_cat] = 0
+        ct_dst_sport_ltm[is_backdoor_cat] = rng.integers(6, 12, nbk)
+        ct_srv_dst[is_backdoor_cat] = rng.integers(6, 12, nbk)
+        ct_state_ttl[is_backdoor_cat] = 3
+
     no = int(is_other.sum())
     if no > 0:
         dur[is_other] = rng.exponential(2.0, no) + 0.1
-        protos[is_other] = rng.choice(["tcp", "udp", "unas"], size=no, p=[0.55, 0.35, 0.10])
-        services[is_other] = rng.choice(["-", "http", "dns"], size=no, p=[0.50, 0.35, 0.15])
-        states[is_other] = rng.choice(["FIN", "INT", "CON"], size=no, p=[0.50, 0.35, 0.15])
-        spkts[is_other] = rng.lognormal(3.2, 0.6, no).astype(np.int64) + 8
-        dpkts[is_other] = rng.lognormal(3.0, 0.7, no).astype(np.int64) + 4
-        sbytes[is_other] = spkts[is_other] * rng.integers(150, 900, no)
-        dbytes[is_other] = dpkts[is_other] * rng.integers(100, 1200, no)
-        rate[is_other] = rng.exponential(900.0, no) + 100.0
-        sttl[is_other] = rng.choice([64, 254], size=no, p=[0.4, 0.6])
-        dttl[is_other] = rng.choice([0, 60], size=no, p=[0.4, 0.6])
-        sload[is_other] = rng.exponential(4e5, no) + 3e4
-        dload[is_other] = rng.exponential(5e5, no) + 4e4
-        sloss[is_other] = rng.integers(0, 5, no)
-        dloss[is_other] = rng.integers(0, 5, no)
-        sinpkt[is_other] = rng.exponential(40.0, no) + 1.0
-        dinpkt[is_other] = rng.exponential(45.0, no) + 1.0
-        sjit[is_other] = rng.exponential(65.0, no) + 10.0
-        djit[is_other] = rng.exponential(75.0, no) + 10.0
-        swin[is_other] = rng.choice([0, 255], size=no, p=[0.3, 0.7])
-        dwin[is_other] = rng.choice([0, 255], size=no, p=[0.3, 0.7])
-        tcprtt[is_other] = rng.exponential(0.03, no) + 0.002
-        synack[is_other] = rng.exponential(0.015, no) + 0.001
-        ackdat[is_other] = rng.exponential(0.015, no) + 0.001
-        ct_dst_sport_ltm[is_other] = rng.integers(8, 28, no)
-        ct_src_dport_ltm[is_other] = rng.integers(3, 20, no)
-        ct_srv_dst[is_other] = rng.integers(8, 28, no)
-        ct_state_ttl[is_other] = rng.choice([1, 2], size=no, p=[0.6, 0.4])
+        protos[is_other] = "udp"
+        services[is_other] = "-"
+        states[is_other] = "INT"
+        spkts[is_other] = rng.lognormal(3.0, 0.4, no).astype(np.int64) + 8
+        dpkts[is_other] = rng.integers(0, 6, no)
+        sbytes[is_other] = spkts[is_other] * rng.integers(150, 600, no)
+        dbytes[is_other] = dpkts[is_other] * rng.integers(80, 400, no)
+        rate[is_other] = rng.exponential(700.0, no) + 120.0
+        sttl[is_other] = 254
+        dttl[is_other] = 0
+        sload[is_other] = rng.exponential(3e5, no) + 4e4
+        dload[is_other] = rng.exponential(1e4, no)
+        sinpkt[is_other] = rng.exponential(25.0, no) + 1.0
+        sjit[is_other] = rng.exponential(55.0, no) + 10.0
+        ct_dst_sport_ltm[is_other] = rng.integers(8, 22, no)
+        ct_src_dport_ltm[is_other] = rng.integers(4, 16, no)
+        ct_srv_dst[is_other] = rng.integers(8, 22, no)
+        ct_state_ttl[is_other] = 2
+
+    # Carve clean orthogonal protocol/timing subspaces across the 5 `is_other` families
+    if int(is_fuzzer.sum()) > 0:
+        nfz = int(is_fuzzer.sum())
+        protos[is_fuzzer] = "udp"
+        services[is_fuzzer] = "dns"
+        states[is_fuzzer] = "REQ"
+        sjit[is_fuzzer] = rng.uniform(350.0, 650.0, nfz)
+        djit[is_fuzzer] = rng.uniform(250.0, 500.0, nfz)
+        sloss[is_fuzzer] = rng.integers(12, 30, nfz)
+    if int(is_analysis.sum()) > 0:
+        nan = int(is_analysis.sum())
+        protos[is_analysis] = "ospf"
+        services[is_analysis] = "smtp"
+        states[is_analysis] = "ACC"
+        dur[is_analysis] = rng.uniform(14.0, 28.0, nan)
+        dttl[is_analysis] = 252
+        dpkts[is_analysis] = rng.integers(10, 24, nan)
+        dbytes[is_analysis] = dpkts[is_analysis] * 300
+    if int(is_generic.sum()) > 0:
+        ngn = int(is_generic.sum())
+        protos[is_generic] = "udp"
+        services[is_generic] = "dns"
+        states[is_generic] = "INT"
+        spkts[is_generic] = rng.integers(2, 4, ngn)
+        sbytes[is_generic] = spkts[is_generic] * 114
+        rate[is_generic] = rng.uniform(35000.0, 65000.0, ngn)
+        sload[is_generic] = rng.uniform(2.5e7, 5.0e7, ngn)
+        ct_dst_sport_ltm[is_generic] = rng.integers(32, 55, ngn)
+    if int(is_shellcode.sum()) > 0:
+        nsh = int(is_shellcode.sum())
+        protos[is_shellcode] = "sctp"
+        services[is_shellcode] = "ssh"
+        states[is_shellcode] = "RST"
+        spkts[is_shellcode] = rng.integers(4, 9, nsh)
+        sbytes[is_shellcode] = spkts[is_shellcode] * 1380
+        tcprtt[is_shellcode] = rng.uniform(0.35, 0.65, nsh)
+        synack[is_shellcode] = rng.uniform(0.20, 0.35, nsh)
+    if int(is_worms.sum()) > 0:
+        nwm = int(is_worms.sum())
+        protos[is_worms] = "icmp"
+        services[is_worms] = "irc"
+        states[is_worms] = "CLO"
+        spkts[is_worms] = rng.integers(60, 110, nwm)
+        sbytes[is_worms] = spkts[is_worms] * 920
+        ct_src_dport_ltm[is_worms] = rng.integers(45, 75, nwm)
+        ct_srv_dst[is_worms] = rng.integers(45, 75, nwm)
 
     smean = np.maximum(40, sbytes // np.maximum(1, spkts))
     dmean = np.maximum(40, dbytes // np.maximum(1, dpkts))
@@ -507,18 +573,24 @@ def generate_synthetic_cicids2017(num_samples: int = 15000, random_state: int = 
         "Flow IAT Min": flow_iat_min,
     }
 
+    cat_idx_map = {name: i for i, name in enumerate(CICIDS_ATTACK_CATEGORIES)}
+    cat_codes = np.array([cat_idx_map.get(str(lbl), 0) for lbl in labels_text], dtype=np.int64)
+
     for idx, col_name in enumerate(CICIDS_EXTRA_COLUMNS, start=21):
         if "Flag" in col_name or idx % 5 == 0:
             features[col_name] = np.where(
                 app == 1,
-                rng.choice([0, 1], p=[0.4, 0.6], size=num_samples),
-                rng.choice([0, 1], p=[0.9, 0.1], size=num_samples),
+                ((cat_codes + idx) % 2).astype(np.int64),
+                rng.choice([0, 1], p=[0.92, 0.08], size=num_samples),
             )
         elif idx < 42:
-            sig = np.where(app == 1, 150.0, 30.0)
-            features[col_name] = np.maximum(0.0, sig + rng.standard_normal(num_samples) * 45.0)
+            # Distinct per-family CICFlowMeter channel signature when `app == 1`
+            family_band = ((cat_codes * 3 + idx) % 7) * 95.0
+            sig = np.where(app == 1, 140.0 + family_band, 28.0)
+            features[col_name] = np.maximum(0.0, sig + rng.standard_normal(num_samples) * 28.0)
         else:
-            features[col_name] = rng.exponential(scale=100.0, size=num_samples)
+            family_idle = np.where(app == 1, 80.0 + ((cat_codes + idx) % 5) * 110.0, 100.0)
+            features[col_name] = rng.exponential(scale=family_idle, size=num_samples)
 
     features["Label"] = labels_text
     features["label_binary"] = labels_binary

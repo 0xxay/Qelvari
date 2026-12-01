@@ -69,16 +69,18 @@ Qelvari/
 ├── src/
 │   ├── dataset_downloader.py     # Real CSV ingestion + vectorized UNSW-NB15 & CICIDS2017 schemas
 │   ├── data_preprocessor.py      # Zero-leakage federated sufficient-statistics transformer
-│   ├── models.py                 # MLP, 1D ResNet, 8-Token Attention, Autoencoder + .pt inference
-│   ├── pqc.py                    # Post-Quantum ML-KEM-768, RLWE-256 HE, Ajtai SIS, ML-DSA & TLS 1.3
+│   ├── models.py                 # MLP, 1D ResNet, 8-Token Attention, Autoencoder + dataset .pt
+│   ├── pqc.py                    # Post-Quantum ML-KEM-768, RLWE-256 HE, Ajtai SIS, ML-DSA & ZKPs
 │   ├── privacy.py                # Opacus DP-SGD, SecAgg+, Lattice/Pedersen Commitments, HE, LDP
+│   ├── soc_engine.py             # Raw PCAP/Zeek parser, Gradient x Input XAI, Suricata rules & PSI drift
 │   ├── attacks.py                # Scaling, Adaptive Norm, Label Flipping & Backdoor + ASR
-│   ├── defenses.py               # Head-aware Multi-Krum, FLAME, Cosine, Reputation, Norm, Median
-│   ├── client.py                 # InstitutionalSuperNode edge executor
-│   ├── server.py                 # CentralFederatedServer coordinator & ML-DSA signed audit ledger
-│   ├── federated_runner.py       # Single-process multi-round benchmark CLI
+│   ├── defenses.py               # Adaptive Multi-Krum, FLAME, Fine-Pruning, Cosine, Reputation
+│   ├── client.py                 # InstitutionalSuperNode edge executor (FedPer + Class-Balanced DP)
+│   ├── server.py                 # CentralFederatedServer (ZKP Blinded SecAgg+ & ML-DSA audit ledger)
+│   ├── federated_runner.py       # Single-process multi-round benchmark CLI + live SSE callback
 │   └── flower_federation.py      # Real networked Flower gRPC server & client runner (TLS 1.3 / mTLS)
 ├── tests/
+│   ├── test_f1_f8_features.py    # PCAP/Zeek, XAI/Drift, Multi-Class, FedPer, Pruning, ZKP, SSE & 429 tests
 │   ├── test_pipeline.py          # Dataset, model, zero-leakage scaler, SecAgg+ & defense tests
 │   ├── test_pqc_upgrades.py      # Post-Quantum ML-KEM, RLWE-256, Ajtai SIS & ML-DSA tests
 │   └── test_security_upgrades.py # Opacus RDP, Top-k energy, Pedersen, Paillier, Audit & ASR tests

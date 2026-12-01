@@ -21,6 +21,7 @@ htmlcov/
 # Agent Skills & Local Generated Data
 .agent/
 data/
+sessions/
 results/checkpoints/
 *.pt
 *.onnx

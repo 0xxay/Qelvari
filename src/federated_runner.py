@@ -1,7 +1,7 @@
 import argparse
 import json
 from pathlib import Path
-from typing import Dict, List, Any
+from typing import Callable, Dict, List, Optional, Any
 import pandas as pd
 import torch
 
@@ -32,6 +32,8 @@ def run_federated_experiment(
     paillier_enabled: bool = False,
     pqc_enabled: bool = True,
     lattice_he_enabled: bool = False,
+    fedper_enabled: bool = False,
+    backdoor_prune: bool = False,
     defense_strategy: str = "norm_clipping",
     attack_type: str = "none",
     compromised_client_id: int = 2,
@@ -43,13 +45,16 @@ def run_federated_experiment(
     local_dp_epsilon: float = 2.0,
     enable_audit_log: bool = True,
     csv_output_name: str = "metrics.csv",
+    results_dir: Optional[Path] = None,
+    on_round_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> pd.DataFrame:
     """
     Executes an end-to-end multi-round Federated Intrusion Detection experiment across 5 silos
-    with Opacus per-sample DP-SGD, drop-resilient SecAgg+ mask recovery, verified Pedersen
-    commitments, Byzantine defenses, and global `.pt` checkpoint export.
+    with Opacus per-sample DP-SGD, drop-resilient SecAgg+ mask recovery, verified Pedersen &
+    Post-Quantum lattice commitments/ZKPs, Byzantine defenses, and `.pt` checkpoint export.
     """
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    active_results_dir = results_dir or RESULTS_DIR
+    active_results_dir.mkdir(parents=True, exist_ok=True)
     dataset_name = dataset_name.lower()
     if model_type.lower() in ["autoencoder", "ae"]:
         multiclass = False
@@ -94,6 +99,7 @@ def run_federated_experiment(
             local_dp_epsilon=local_dp_epsilon,
             pedersen_commitment=True,
             pqc_enabled=pqc_enabled,
+            fedper_enabled=fedper_enabled,
         )
         node.batch_size = batch_size
         if attack_type != "none" and cid == compromised_client_id:
@@ -115,6 +121,8 @@ def run_federated_experiment(
         paillier_enabled=paillier_enabled,
         pqc_enabled=pqc_enabled,
         lattice_he_enabled=lattice_he_enabled,
+        backdoor_prune=backdoor_prune,
+        results_dir=active_results_dir,
         num_clients=5,
         enable_audit_log=enable_audit_log,
     )
@@ -157,15 +165,27 @@ def run_federated_experiment(
                 for cid in client_updates.keys()
             }
 
+        # In `zkp_secagg` (Blinded Server ZKP Mode, `L2`/`F7`), pass empty placeholder dicts for
+        # `client_updates` so the coordinator NEVER inspects plaintext client weights!
+        updates_for_server = (
+            {cid: {} for cid in client_updates}
+            if (defense_strategy == "zkp_secagg" and secagg_enabled and masked_updates is not None)
+            else client_updates
+        )
         round_result = server.aggregate_and_evaluate(
             round_num=r,
-            client_updates=client_updates,
+            client_updates=updates_for_server,
             client_sample_counts=client_sample_counts,
             masked_updates=masked_updates,
             secagg_engine=secagg_engine if secagg_enabled else None,
             client_telemetry=client_telemetry_list,
             evaluate_backdoor=(attack_type == "backdoor"),
         )
+
+        personalized_acc = round_result["accuracy"]
+        if fedper_enabled and server.test_loader is not None:
+            honest_nodes = [n for n in clients if not n.is_compromised] or clients
+            personalized_acc = sum(n.evaluate_personalized(server.test_loader) for n in honest_nodes) / len(honest_nodes)
 
         honest_telemetry = [t for t in client_telemetry_list if t["client_id"] != compromised_client_id or attack_type == "none"]
         max_epsilon = max(t["epsilon"] for t in honest_telemetry)
@@ -204,6 +224,10 @@ def run_federated_experiment(
             "pqc_enabled": pqc_enabled,
             "pqc_kem_verified": round_result.get("pqc_kem_verified", False),
             "pqc_signatures_verified": round_result.get("pqc_signatures_verified", False),
+            "zkp_verified": round_result.get("zkp_verified", False),
+            "pruned_channels": round_result.get("pruned_channels", 0),
+            "fedper_enabled": fedper_enabled,
+            "personalized_accuracy": round(personalized_acc, 4),
             "he_scheme": round_result.get("he_scheme", "disabled"),
             "commitments_verified": round_result["commitments_verified"],
             "secagg_verified": round_result["secagg_verified"],
@@ -216,9 +240,16 @@ def run_federated_experiment(
             "elapsed_seconds": round_result["elapsed_seconds"],
         }
         metrics_records.append(record)
+        csv_path = active_results_dir / csv_output_name
+        pd.DataFrame(metrics_records).to_csv(csv_path, index=False)
+        if on_round_complete is not None:
+            try:
+                on_round_complete({**record, "total_rounds": num_rounds})
+            except Exception:
+                pass
 
     metrics_df = pd.DataFrame(metrics_records)
-    csv_path = RESULTS_DIR / csv_output_name
+    csv_path = active_results_dir / csv_output_name
     metrics_df.to_csv(csv_path, index=False)
     print(f"\n[SUCCESS] Experiment completed. Global checkpoint & metrics saved to {csv_path}")
     return metrics_df
@@ -238,13 +269,16 @@ if __name__ == "__main__":
     parser.add_argument("--paillier", action="store_true", help="Enable Homomorphic Encryption over output head (RLWE-256 when PQC active, else Paillier-3072)")
     parser.add_argument("--lattice_he", action="store_true", help="Enable Post-Quantum Ring-LWE (RLWE-256) SIMD Homomorphic Encryption")
     parser.add_argument("--no_pqc", action="store_true", help="Disable Post-Quantum Cryptography suite (ML-KEM-768, Ajtai SIS, ML-DSA)")
+    parser.add_argument("--fedper", action="store_true", help="Enable Personalized Silo Classification Heads (FedPer)")
+    parser.add_argument("--backdoor_prune", action="store_true", help="Enable Counterfactual Fine-Pruning against backdoor triggers")
     parser.add_argument(
         "--defense",
         type=str,
         default="norm_clipping",
         choices=[
             "fedavg", "norm_clipping", "trimmed_mean", "coordinate_median",
-            "cosine_similarity", "multi_krum", "flame", "reputation", "adaptive_clipping",
+            "cosine_similarity", "multi_krum", "flame", "flame_prune",
+            "reputation", "adaptive_clipping", "zkp_secagg",
         ],
     )
     parser.add_argument("--model", type=str, default="mlp", choices=["mlp", "resnet", "attention", "autoencoder"])
@@ -275,6 +309,8 @@ if __name__ == "__main__":
         paillier_enabled=args.paillier,
         pqc_enabled=not args.no_pqc,
         lattice_he_enabled=args.lattice_he,
+        fedper_enabled=args.fedper,
+        backdoor_prune=args.backdoor_prune,
         defense_strategy=args.defense,
         attack_type=args.attack,
         compromised_client_id=args.compromised_client,

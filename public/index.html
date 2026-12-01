@@ -873,6 +873,7 @@
               </div>
               <label class="toggle-row"><span>Multi-Class Attribution</span><input type="checkbox" id="cfg-multiclass" /></label>
               <label class="toggle-row"><span>Non-IID Skew (Dirichlet α=0.5)</span><input type="checkbox" id="cfg-noniid" /></label>
+              <label class="toggle-row"><span>Personalized Silo Heads (FedPer)</span><input type="checkbox" id="cfg-fedper" /></label>
             </div>
 
             <div class="wb-col">
@@ -918,6 +919,7 @@
               <p style="font-size:12px; color:var(--ink-muted); margin-top:8px;">
                 Simulates an insider breach inside one sovereign institution during local weight computation.
               </p>
+              <label class="toggle-row" style="margin-top:8px;"><span>Counterfactual Backdoor Fine-Pruning</span><input type="checkbox" id="cfg-prune" /></label>
             </div>
 
             <div class="wb-col">
@@ -925,7 +927,9 @@
               <div class="field">
                 <label for="cfg-defense">Aggregation Defense</label>
                 <select id="cfg-defense">
-                  <option value="multi_krum">Multi-Krum (Geometric)</option>
+                  <option value="multi_krum">Adaptive Multi-Krum (Geometric + MAD Gate)</option>
+                  <option value="zkp_secagg">Zero-Knowledge Blinded SecAgg+ (Lattice ZKP)</option>
+                  <option value="flame_prune">FLAME + Backdoor Fine-Pruning</option>
                   <option value="norm_clipping">Norm + Head Sign Guard</option>
                   <option value="cosine_similarity">Cosine Similarity (FLTrust)</option>
                   <option value="flame">FLAME (Clustering + Clip)</option>
@@ -1031,16 +1035,17 @@
       <div class="wrap">
         <div class="sec-head" style="margin-top:34px;">
           <div>
-            <h1 style="font-size:clamp(2rem, 3.4vw, 2.75rem);">Live Network Flow Scanner</h1>
-            <p>Classify network traffic batches or custom UNSW-NB15 / CICIDS2017 CSV captures using the persisted global PyTorch checkpoint (<code>latest_global.pt</code>).</p>
+            <h1 style="font-size:clamp(2rem, 3.4vw, 2.75rem);">Live Network Flow &amp; PCAP Scanner</h1>
+            <p>Classify raw Wireshark <code>.pcap</code>/<code>.pcapng</code> captures, Suricata/Zeek JSON logs, or UNSW-NB15 / CICIDS2017 CSVs using dataset-matched global checkpoints, <code>Gradient × Input</code> XAI, and PSI concept-drift monitoring.</p>
           </div>
+          <a class="btn-pill btn-ghost btn-sm" href="/api/sample-pcap" download="qelvari_sample_capture.pcap">Download Sample .pcap</a>
         </div>
 
         <div class="panel" style="margin-bottom:20px;">
           <div style="display:grid; grid-template-columns: 1.2fr 1fr auto; gap:20px; align-items:end;">
             <div class="field" style="margin:0;">
-              <label for="scan-file">Upload Network Flow CSV (UNSW-NB15 / CICIDS2017 / Custom, max 4.2 MB)</label>
-              <input type="file" id="scan-file" accept=".csv" />
+              <label for="scan-file">Upload Wireshark PCAP / Suricata-Zeek JSON / Flow CSV (max 4.2 MB)</label>
+              <input type="file" id="scan-file" accept=".csv,.pcap,.pcapng,.cap,.json,.jsonl,.log" />
             </div>
             <div>
               <div class="field" style="margin-bottom:8px;">
@@ -1061,7 +1066,17 @@
           </div>
         </div>
 
-        <div id="scan-kpis" class="bento-metrics" style="grid-template-columns:repeat(4,1fr); display:none; margin-bottom:18px;"></div>
+        <div id="scan-kpis" class="bento-metrics" style="grid-template-columns:repeat(5,1fr); display:none; margin-bottom:18px;"></div>
+
+        <div id="scan-drift-banner" class="verdict-banner isolated" style="display:none; margin-bottom:16px; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;"></div>
+
+        <div id="scan-rules-panel" class="panel" style="display:none; margin-bottom:18px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:12px; flex-wrap:wrap;">
+            <h3 style="margin:0; font-size:15px;">Auto-Generated Suricata IDS &amp; Firewall Mitigation Rules</h3>
+            <button class="btn-pill btn-ghost btn-sm" onclick="copyMitigationRules()">Copy Ruleset</button>
+          </div>
+          <pre id="scan-rules-code" class="ledger-box" style="margin:0; font-size:11.5px; white-space:pre-wrap;"></pre>
+        </div>
 
         <div id="scan-actions" style="display:none; margin-bottom:14px;">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
@@ -1574,9 +1589,22 @@
       }
     }
 
+    const QELVARI_SID = (() => {
+      try {
+        let sid = sessionStorage.getItem('qelvari_sid');
+        if (!sid) {
+          sid = 'qel-' + Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(16).padStart(2, '0')).join('');
+          sessionStorage.setItem('qelvari_sid', sid);
+        }
+        return sid;
+      } catch (_) {
+        return 'qel-local01';
+      }
+    })();
+
     async function loadState(ds = 'unsw') {
       try {
-        const res = await fetch(`/api/state?dataset=${encodeURIComponent(ds)}`);
+        const res = await fetch(`/api/state?dataset=${encodeURIComponent(ds)}`, { headers: { 'X-Qelvari-Session': QELVARI_SID } });
         const data = await res.json();
         renderState(data);
       } catch (e) {
@@ -1590,9 +1618,10 @@
       btn.disabled = true;
       scene3d.boosting = true;
       const t0 = performance.now();
+      let liveRoundStatus = 'Training 5 Silos';
       const tick = setInterval(() => {
         const sec = ((performance.now() - t0) / 1000).toFixed(1);
-        btn.textContent = `Training 5 Silos · ${sec}s`;
+        btn.textContent = `${liveRoundStatus} · ${sec}s`;
       }, 100);
 
       try {
@@ -1601,6 +1630,8 @@
           model_type: document.getElementById('cfg-model').value,
           multiclass: document.getElementById('cfg-multiclass').checked,
           non_iid: document.getElementById('cfg-noniid').checked,
+          fedper_enabled: document.getElementById('cfg-fedper').checked,
+          backdoor_prune: document.getElementById('cfg-prune').checked,
           num_rounds: Number(document.getElementById('cfg-rounds').value),
           dp_enabled: document.getElementById('cfg-dp').checked,
           clipping_norm: Number(document.getElementById('cfg-clip').value),
@@ -1612,17 +1643,67 @@
           paillier_enabled: document.getElementById('cfg-paillier').checked,
           lattice_he_enabled: document.getElementById('cfg-paillier').checked && document.getElementById('cfg-pqc').checked,
           enable_audit_log: true,
+          session_id: QELVARI_SID,
           attack_type: document.getElementById('cfg-attack').value,
           compromised_client_id: Number(document.getElementById('cfg-badcid').value),
           defense_strategy: document.getElementById('cfg-defense').value
         };
-        const res = await fetch('/api/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+        const res = await fetch('/api/run-stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Qelvari-Session': QELVARI_SID },
+          body: JSON.stringify(body)
+        });
         if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
-        renderState(data);
+
+        let finalData = null;
+        const streamedRounds = [];
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const chunks = buf.split('\n\n');
+            buf = chunks.pop() || '';
+            for (const block of chunks) {
+              const evMatch = block.match(/^event:\s*(.+)$/m);
+              const dataMatch = block.match(/^data:\s*(.+)$/m);
+              if (!evMatch || !dataMatch) continue;
+              const ev = evMatch[1].trim();
+              const payload = JSON.parse(dataMatch[1]);
+              if (ev === 'round') {
+                streamedRounds.push(payload);
+                liveRoundStatus = `Round ${payload.round}/${payload.total_rounds} (${pct(payload.accuracy)})`;
+                document.getElementById('k-rnd').textContent = `R${payload.round}`;
+                document.getElementById('k-acc').textContent = pct(payload.accuracy);
+                renderCharts(streamedRounds);
+              } else if (ev === 'complete') {
+                finalData = payload;
+              } else if (ev === 'error') {
+                throw new Error(payload.detail || 'Stream failed');
+              }
+            }
+          }
+        }
+
+        if (!finalData) {
+          const fallback = await fetch('/api/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Qelvari-Session': QELVARI_SID },
+            body: JSON.stringify(body)
+          });
+          if (!fallback.ok) throw new Error(await fallback.text());
+          finalData = await fallback.json();
+        }
+
+        renderState(finalData);
         const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-        const L = data.latest;
-        note.textContent = `Last run completed in ${elapsed}s · Accuracy ${pct(L.accuracy)}`;
+        const L = finalData.latest;
+        const persTxt = L.fedper_enabled ? ` · FedPer ${pct(L.personalized_accuracy)}` : '';
+        note.textContent = `Last run completed in ${elapsed}s · Accuracy ${pct(L.accuracy)}${persTxt}`;
         showToast(`Consensus complete in ${elapsed}s · Accuracy ${pct(L.accuracy)} · RDP ε=${Number(L.rdp_epsilon).toFixed(2)}`);
       } catch (e) {
         showToast('Federation error: ' + e.message, true);
@@ -1636,7 +1717,7 @@
 
     async function verifyLedger() {
       try {
-        const res = await fetch('/api/verify-ledger');
+        const res = await fetch('/api/verify-ledger', { headers: { 'X-Qelvari-Session': QELVARI_SID } });
         const d = await res.json();
         showToast(d.message, !d.valid);
       } catch (e) {
@@ -1645,7 +1726,7 @@
     }
 
     function drawScanRows(rows) {
-      const cols = ['Flow_Index', 'Verdict', 'Predicted_Class', 'Threat_Confidence', 'Primary_Anomaly_Signal'];
+      const cols = ['Flow_Index', 'Verdict', 'Predicted_Class', 'Threat_Confidence', 'Primary_Anomaly_Signal', 'XAI_Top_Attribution', 'Mitigation_Action'];
       document.querySelector('#tbl-scan thead').innerHTML = '<tr>' + cols.map(c => `<th>${c.replace(/_/g, ' ')}</th>`).join('') + '</tr>';
       document.querySelector('#tbl-scan tbody').innerHTML = rows.map(r => {
         const isAtk = r.Verdict === 'INTRUSION';
@@ -1663,6 +1744,8 @@
             </div>
           </td>
           <td><code>${r.Primary_Anomaly_Signal}</code></td>
+          <td style="font-size:11.5px; max-width:280px; white-space:normal;"><code>${r.XAI_Top_Attribution || '-'}</code></td>
+          <td style="font-size:11.5px;">${r.Mitigation_Action || '-'}</td>
         </tr>`;
       }).join('');
     }
@@ -1674,6 +1757,14 @@
       drawScanRows(filtered);
     }
 
+    function copyMitigationRules() {
+      const txt = document.getElementById('scan-rules-code').textContent || '';
+      if (txt && navigator.clipboard) {
+        navigator.clipboard.writeText(txt);
+        showToast('Suricata & iptables mitigation rules copied to clipboard.');
+      }
+    }
+
     async function runFlowScan() {
       const btn = document.getElementById('btn-scan');
       btn.disabled = true;
@@ -1683,23 +1774,49 @@
         fd.append('dataset_name', document.getElementById('cfg-dataset').value);
         fd.append('sample_count', document.getElementById('scan-count').value);
         fd.append('mia_defense', document.getElementById('scan-mia').checked);
+        fd.append('session_id', QELVARI_SID);
         const f = document.getElementById('scan-file').files[0];
         if (f) fd.append('file', f);
 
-        const res = await fetch('/api/scan', { method: 'POST', body: fd });
+        const res = await fetch('/api/scan', { method: 'POST', headers: { 'X-Qelvari-Session': QELVARI_SID }, body: fd });
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
         const s = data.summary;
+        const drift = data.concept_drift || {};
+        const rules = data.mitigation_rules || [];
         lastScanRows = data.rows || [];
 
         document.getElementById('scan-empty').style.display = 'none';
         const kpiEl = document.getElementById('scan-kpis');
         kpiEl.style.display = 'grid';
+        const driftColor = drift.retrain_recommended ? 'var(--danger)' : (drift.status === 'MODERATE_DRIFT' ? 'var(--warn)' : 'var(--accent)');
         kpiEl.innerHTML = `
-          <div class="metric-tile"><div class="metric-lbl">Active Checkpoint</div><div class="metric-val mono">${s.model_type}</div><div class="metric-sub">${s.dataset} (${s.num_classes} classes)</div></div>
+          <div class="metric-tile"><div class="metric-lbl">Active Checkpoint</div><div class="metric-val mono">${s.model_type}</div><div class="metric-sub">${s.dataset} · ${s.source_format || 'SAMPLE'}</div></div>
           <div class="metric-tile"><div class="metric-lbl">Flows Evaluated</div><div class="metric-val num">${s.total_scanned}</div><div class="metric-sub">Zero-Leakage Scaled</div></div>
           <div class="metric-tile"><div class="metric-lbl">Intrusions Flagged</div><div class="metric-val num" style="color:var(--danger);">${s.intrusions_flagged}</div><div class="metric-sub">Alert Rate: ${pct(s.alert_rate)}</div></div>
-          <div class="metric-tile"><div class="metric-lbl">Benign Cleared</div><div class="metric-val num" style="color:var(--accent);">${s.benign_cleared}</div><div class="metric-sub">Mean Confidence: ${s.mean_confidence}</div></div>`;
+          <div class="metric-tile"><div class="metric-lbl">Benign Cleared</div><div class="metric-val num" style="color:var(--accent);">${s.benign_cleared}</div><div class="metric-sub">Mean Confidence: ${s.mean_confidence}</div></div>
+          <div class="metric-tile"><div class="metric-lbl">Concept Drift (PSI)</div><div class="metric-val num" style="color:${driftColor};">${Number(drift.psi || 0).toFixed(3)}</div><div class="metric-sub">${drift.status || 'STABLE'} (|z|=${Number(drift.mean_abs_z || 0).toFixed(2)})</div></div>`;
+
+        const driftBanner = document.getElementById('scan-drift-banner');
+        if (drift.retrain_recommended) {
+          driftBanner.style.display = 'flex';
+          driftBanner.innerHTML = `
+            <div>
+              <h3 style="color:var(--danger); margin:0 0 4px;">Distribution Shift Detected (PSI = ${drift.psi}, Mean |z| = ${drift.mean_abs_z})</h3>
+              <p style="margin:0;">Incoming subnet traffic diverges from the federated baseline. Triggering a fresh cross-silo training round is recommended.</p>
+            </div>
+            <button class="btn-pill btn-solid btn-sm" onclick="switchView('overview'); runFederation();">Trigger Federated Retraining</button>`;
+        } else {
+          driftBanner.style.display = 'none';
+        }
+
+        const rulesPanel = document.getElementById('scan-rules-panel');
+        if (rules.length > 0) {
+          rulesPanel.style.display = 'block';
+          document.getElementById('scan-rules-code').textContent = rules.join('\n\n');
+        } else {
+          rulesPanel.style.display = 'none';
+        }
 
         document.getElementById('scan-actions').style.display = 'block';
         document.getElementById('scan-table-wrap').style.display = 'block';

@@ -7,9 +7,9 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from . import get_storage_root
-from .models import create_ids_model, train_epoch
+from .models import AutoencoderIDSModel, create_ids_model, evaluate_model, train_epoch
 from .privacy import PrivacyEngineDP, LocalDPEngine, PedersenCommitment
-from .pqc import MLDSASignatureEngine
+from .pqc import MLDSASignatureEngine, SchnorrLatticeZKP
 from .attacks import AdversarialAttacks
 
 
@@ -53,6 +53,8 @@ class InstitutionalSuperNode:
         local_dp_epsilon: float = 2.0,
         pedersen_commitment: bool = True,
         pqc_enabled: bool = True,
+        fedper_enabled: bool = False,
+        zkp_norm_bound: float = 22.0,
         device: str = "cpu",
     ):
         self.client_id = client_id
@@ -92,6 +94,11 @@ class InstitutionalSuperNode:
         if self.pqc_enabled:
             silo_seed = f"QELVARI-SILO-MLDSA-KEY-{self.client_id}".encode("utf-8").ljust(32, b"\x00")[:32]
             self.pqc_public_key, self._pqc_secret_key = MLDSASignatureEngine.keygen(seed=silo_seed)
+
+        self.fedper_enabled = fedper_enabled
+        self.zkp_norm_bound = zkp_norm_bound
+        self._personal_head_state: Dict[str, torch.Tensor] = {}
+        self._class_weights: Optional[torch.Tensor] = None
 
         self.is_compromised = False
         self.attack_type = "none"  # "none", "label_flipping", "model_scaling", "adaptive_poisoning", "backdoor"
@@ -135,8 +142,23 @@ class InstitutionalSuperNode:
                     X, y, trigger_value=4.5, target_label=0, poison_fraction=0.55
                 )
 
+        if self.multiclass and self.num_classes > 2:
+            counts = torch.bincount(y.clamp(min=0, max=self.num_classes - 1), minlength=self.num_classes).float()
+            inv = (float(len(y)) / (float(self.num_classes) * counts.clamp(min=1.0))).pow(0.45)
+            self._class_weights = inv.clamp(min=0.65, max=3.25)
+
         dataset = TensorDataset(X, y)
         self.train_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+
+    def _head_keys(self, state_dict: Dict[str, torch.Tensor]) -> Tuple[str, ...]:
+        float_keys = [k for k, v in state_dict.items() if v.is_floating_point() and "threshold" not in k]
+        return tuple(float_keys[-2:]) if len(float_keys) >= 2 else tuple(float_keys)
+
+    def evaluate_personalized(self, loader: DataLoader) -> float:
+        """Evaluates this SuperNode's personalized head (`FedPer`) on `loader`."""
+        criterion = nn.CrossEntropyLoss()
+        metrics = evaluate_model(self.model, loader, criterion, self.device)
+        return float(metrics["accuracy"])
 
     def train_local_round(
         self,
@@ -144,12 +166,22 @@ class InstitutionalSuperNode:
         epochs: int = 1,
         lr: float = 0.001,
     ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
-        """Executes local edge training, applies DP/sparsification/commitments, and returns (dW, telemetry)."""
+        """Executes local edge training, applies DP/sparsification/commitments/ZKP, and returns (dW, telemetry)."""
         if self.train_loader is None:
             self.load_data(batch_size=self.batch_size)
 
-        self.model.set_weights(global_weights)
-        criterion = nn.CrossEntropyLoss()
+        merged_init = {k: v.clone() for k, v in global_weights.items()}
+        if self.fedper_enabled and self._personal_head_state and not isinstance(self.model, AutoencoderIDSModel):
+            for hk, hv in self._personal_head_state.items():
+                if hk in merged_init and merged_init[hk].shape == hv.shape:
+                    merged_init[hk] = hv.clone()
+
+        self.model.set_weights(merged_init)
+        criterion = (
+            nn.CrossEntropyLoss(weight=self._class_weights.to(self.device))
+            if (self.multiclass and self._class_weights is not None)
+            else nn.CrossEntropyLoss()
+        )
 
         used_per_sample_dp = False
         if self.dp_enabled and self.use_opacus and not (self.is_compromised and self.attack_type in ["model_scaling", "adaptive_poisoning"]):
@@ -174,8 +206,12 @@ class InstitutionalSuperNode:
             avg_loss = train_loss / max(1, epochs)
 
         local_weights = self.model.get_weights()
+        if self.fedper_enabled and not isinstance(self.model, AutoencoderIDSModel):
+            for hk in self._head_keys(local_weights):
+                self._personal_head_state[hk] = local_weights[hk].detach().cpu().clone()
+
         raw_update: Dict[str, torch.Tensor] = {
-            key: (local_weights[key] - global_weights[key].cpu() if local_weights[key].is_floating_point() else local_weights[key])
+            key: (local_weights[key] - merged_init[key].cpu() if local_weights[key].is_floating_point() else local_weights[key])
             for key in global_weights.keys()
         }
 
@@ -212,6 +248,7 @@ class InstitutionalSuperNode:
         sha3_commitment, sha3_blinding = None, None
         ajtai_commitment, ajtai_blinding = None, None
         pqc_signature = None
+        zkp_norm_proof = None
         if self.pedersen_commitment:
             norm_vec = np.array([committed_norm], dtype=np.float64)
             commitment_hash, blinding_factor = self.pedersen_engine.commit(norm_vec)
@@ -221,6 +258,7 @@ class InstitutionalSuperNode:
                 ajtai_commitment, ajtai_blinding = self.pedersen_engine.commit_pqc(committed_norm)
                 sig_msg = f"{self.client_id}:{committed_norm:.6f}:{sha3_commitment}".encode("utf-8")
                 pqc_signature = MLDSASignatureEngine.sign(sig_msg, self._pqc_secret_key)
+                zkp_norm_proof = SchnorrLatticeZKP.prove_norm_bound(committed_norm, self.zkp_norm_bound)
 
         privacy_stats = self.dp_engine.get_privacy_budget()
         telemetry = {
@@ -243,6 +281,7 @@ class InstitutionalSuperNode:
             "ajtai_blinding": ajtai_blinding,
             "pqc_signature": pqc_signature,
             "pqc_public_key": self.pqc_public_key,
+            "zkp_norm_proof": zkp_norm_proof,
         }
 
         return protected_update, telemetry

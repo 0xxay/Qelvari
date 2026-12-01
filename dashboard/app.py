@@ -428,6 +428,7 @@ with st.expander("Experiment Configuration Panel", expanded=False):
             disabled=(selected_model == "autoencoder"),
         )
         non_iid_toggle = st.checkbox("Non-IID Skew (Dirichlet alpha=0.5)", value=False)
+        fedper_toggle = st.checkbox("Personalized Silo Heads (FedPer)", value=False)
         rounds_count = st.slider("Federated Rounds", 2, 8, 3)
 
     with ctrl_col2:
@@ -478,6 +479,8 @@ with st.expander("Experiment Configuration Panel", expanded=False):
             "Byzantine Defense",
             [
                 "Multi-Krum (Provable Geometric)",
+                "Zero-Knowledge Blinded SecAgg+ (ZKP)",
+                "FLAME + Backdoor Fine-Pruning",
                 "Norm + Head Sign Guard",
                 "Cosine Similarity (FLTrust)",
                 "FLAME (DBSCAN Clustering + DP)",
@@ -493,6 +496,8 @@ with st.expander("Experiment Configuration Panel", expanded=False):
             "Norm + Head Sign Guard": "norm_clipping",
             "Cosine Similarity (FLTrust)": "cosine_similarity",
             "Multi-Krum (Provable Geometric)": "multi_krum",
+            "Zero-Knowledge Blinded SecAgg+ (ZKP)": "zkp_secagg",
+            "FLAME + Backdoor Fine-Pruning": "flame_prune",
             "FLAME (DBSCAN Clustering + DP)": "flame",
             "Client Reputation-Weighted (EMA)": "reputation",
             "Adaptive Clip Norm": "adaptive_clipping",
@@ -522,6 +527,7 @@ if run_btn:
             paillier_enabled=paillier_toggle,
             pqc_enabled=pqc_toggle,
             lattice_he_enabled=paillier_toggle and pqc_toggle,
+            fedper_enabled=fedper_toggle,
             defense_strategy=selected_defense,
             attack_type=selected_attack,
             compromised_client_id=compromised_cid,
@@ -814,10 +820,16 @@ elif st.session_state.active_page == "Live Flow Scanner":
     </div>
     """, unsafe_allow_html=True)
 
-    ckpt_file = ROOT_DIR / "results" / "checkpoints" / "latest_global.pt"
+    from src.models import resolve_dataset_checkpoint
+    from src.soc_engine import ingest_flow_upload
+
+    ckpt_file = resolve_dataset_checkpoint(dataset_key) or (ROOT_DIR / "results" / "checkpoints" / "latest_global.pt")
     sc1, sc2, sc3 = st.columns([2, 1, 1])
     with sc1:
-        uploaded_csv = st.file_uploader("Upload UNSW-NB15 / CICIDS2017 / Custom Flow CSV", type=["csv"])
+        uploaded_csv = st.file_uploader(
+            "Upload Wireshark PCAP / Suricata-Zeek JSON / Flow CSV",
+            type=["csv", "pcap", "pcapng", "cap", "json", "jsonl", "log"],
+        )
     with sc2:
         sample_count = st.slider("Live Test Subnet Sample Size", 20, 250, 60, 10)
         mia_guard = st.checkbox("Enable MIA Laplace Defense (eps=1.0)", value=False)
@@ -830,8 +842,7 @@ elif st.session_state.active_page == "Live Flow Scanner":
     elif uploaded_csv is not None or scan_sample_btn:
         try:
             if uploaded_csv is not None:
-                raw_df = pd.read_csv(uploaded_csv, low_memory=False).head(500)
-                df_to_scan = normalize_real_csv(raw_df, dataset_key)
+                df_to_scan, _ = ingest_flow_upload(uploaded_csv.getvalue(), uploaded_csv.name, dataset_name=dataset_key)
             else:
                 _, test_csv_path = ensure_dataset_available(dataset_key)
                 df_to_scan = pd.read_csv(test_csv_path, low_memory=False).sample(n=sample_count, random_state=None).reset_index(drop=True)
@@ -840,6 +851,7 @@ elif st.session_state.active_page == "Live Flow Scanner":
                 df_to_scan,
                 checkpoint_path=ckpt_file,
                 mia_defense_eps=1.0 if mia_guard else None,
+                dataset_name=dataset_key,
             )
             n_total = len(verdicts_df)
             n_atk = int((verdicts_df["Verdict"] == "INTRUSION").sum())

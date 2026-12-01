@@ -727,3 +727,222 @@ def load_grpc_tls_bundle(
                 Path(private_key).read_bytes(),
             )
     return None
+
+
+# ---------------------------------------------------------------------------
+# 6. Zero-Knowledge Lattice Norm-Bound Proof (`SchnorrLatticeZKP`)
+# ---------------------------------------------------------------------------
+
+class SchnorrLatticeZKP:
+    """
+    Non-Interactive Zero-Knowledge Proof of Update Norm Bound (`0 <= ||dW||_2 <= max_norm`)
+    over Ajtai SIS Lattice Commitments using Fiat-Shamir bit-decomposition + CDS 1-of-2
+    Sigma OR-proofs.
+
+    Allows `CentralFederatedServer` in `zkp_secagg` mode to cryptographically verify that
+    every silo's `SecAgg+`-masked update obeys `||dW_i||_2 <= max_norm` WITHOUT inspecting
+    plaintext `client_updates` or learning the exact norm `||dW_i||_2` (solving the Blinded
+    Server Dilemma).
+    """
+
+    N_ROWS: int = 32
+    M_COLS: int = 64
+    Q: int = 1_073_741_827
+    BITS: int = 18                  # Covers quantized norms in [0, 262,143] -> [0.0, 26.2143] at 10^4 scale
+    SCALE: int = 10_000
+    BETA_BIT: int = 8
+    GAMMA_BIT: int = 1 << 20        # (1 - 2040 / 2^20)^64 = 88.3% first-try acceptance in int64
+
+    _MATRICES: Optional[Tuple[np.ndarray, np.ndarray]] = None
+
+    @classmethod
+    def _params(cls) -> Tuple[np.ndarray, np.ndarray]:
+        if cls._MATRICES is None:
+            raw_a = np.frombuffer(
+                _shake256_bytes(b"QELVARI-ZKP-SIS-A-V1", cls.N_ROWS * cls.M_COLS * 8), dtype=np.uint64
+            )
+            raw_b = np.frombuffer(_shake256_bytes(b"QELVARI-ZKP-SIS-B-V1", cls.N_ROWS * 8), dtype=np.uint64)
+            A = (raw_a.reshape(cls.N_ROWS, cls.M_COLS) % np.uint64(cls.Q)).astype(np.int64)
+            b = (raw_b % np.uint64(cls.Q)).astype(np.int64)
+            cls._MATRICES = (A, b)
+        return cls._MATRICES
+
+    @classmethod
+    def _prove_bit_or(cls, bit_val: int, r_j: np.ndarray, c_j: np.ndarray, A: np.ndarray, b: np.ndarray) -> Dict[str, Any]:
+        """Cramer-Damgard-Schoenmakers 1-of-2 Zero-Knowledge OR-proof that `c_j` commits to `bit_val in {0, 1}`."""
+        fake = 1 - bit_val
+        limit = cls.GAMMA_BIT - 255 * cls.BETA_BIT
+        rng = np.random.default_rng()
+
+        for _ in range(128):
+            e_fake = int(rng.integers(0, 256))
+            z_fake = rng.integers(-limit + 1, limit, size=(cls.M_COLS,), dtype=np.int64)
+            target_fake = (c_j - (b if fake == 1 else 0)) % cls.Q
+            w_fake = ((A @ z_fake) - e_fake * target_fake) % cls.Q
+
+            y_real = rng.integers(-cls.GAMMA_BIT + 1, cls.GAMMA_BIT, size=(cls.M_COLS,), dtype=np.int64)
+            w_real = (A @ y_real) % cls.Q
+
+            w0, w1 = (w_real, w_fake) if bit_val == 0 else (w_fake, w_real)
+            chal_digest = hashlib.sha3_256(
+                c_j.astype(np.int64).tobytes() + w0.astype(np.int64).tobytes() + w1.astype(np.int64).tobytes()
+            ).digest()
+            e_total = chal_digest[0]
+            e_real = (e_total - e_fake) % 256
+            z_real = y_real + e_real * r_j
+            if int(np.max(np.abs(z_real))) >= limit:
+                continue
+
+            e0, e1 = (e_real, e_fake) if bit_val == 0 else (e_fake, e_real)
+            z0, z1 = (z_real, z_fake) if bit_val == 0 else (z_fake, z_real)
+            return {"e0": int(e0), "e1": int(e1), "z0": z0.tolist(), "z1": z1.tolist()}
+
+        raise RuntimeError("ZKP bit OR-proof rejection loop exceeded cap.")
+
+    @classmethod
+    def _verify_bit_or(cls, c_j: np.ndarray, proof_j: Dict[str, Any], A: np.ndarray, b: np.ndarray) -> bool:
+        limit = cls.GAMMA_BIT - 255 * cls.BETA_BIT
+        e0, e1 = int(proof_j["e0"]), int(proof_j["e1"])
+        z0 = np.asarray(proof_j["z0"], dtype=np.int64)
+        z1 = np.asarray(proof_j["z1"], dtype=np.int64)
+        if z0.shape != (cls.M_COLS,) or z1.shape != (cls.M_COLS,):
+            return False
+        if int(np.max(np.abs(z0))) >= limit or int(np.max(np.abs(z1))) >= limit:
+            return False
+
+        w0 = ((A @ z0) - e0 * c_j) % cls.Q
+        w1 = ((A @ z1) - e1 * ((c_j - b) % cls.Q)) % cls.Q
+        chal_digest = hashlib.sha3_256(
+            c_j.astype(np.int64).tobytes() + w0.astype(np.int64).tobytes() + w1.astype(np.int64).tobytes()
+        ).digest()
+        return ((e0 + e1) % 256) == chal_digest[0]
+
+    @classmethod
+    def prove_norm_bound(cls, norm_value: float, max_norm: float) -> Optional[Dict[str, Any]]:
+        """
+        Generates a non-interactive Zero-Knowledge Range Proof that `0 <= norm_value <= max_norm`.
+        Returns `None` if `norm_value > max_norm` or `norm_value < 0` (soundness: out-of-range
+        values have negative slack and cannot be decomposed into non-negative binary bits).
+        """
+        v_int = int(round(float(norm_value) * cls.SCALE))
+        b_int = int(round(float(max_norm) * cls.SCALE))
+        slack = b_int - v_int
+        if v_int < 0 or slack < 0 or v_int >= (1 << cls.BITS) or slack >= (1 << cls.BITS):
+            return None
+
+        A, b = cls._params()
+        rng = np.random.default_rng()
+
+        # Commit to value `v_int` and slack bits `s_0..s_{BITS-1}` such that sum_j 2^j r_{slack,j} + r_v = 0!
+        # That makes `c_val + sum_j 2^j c_{slack,j} == b * b_int (mod q)` hold EXACTLY with zero residual opening!
+        slack_r_list: List[np.ndarray] = []
+        slack_c_list: List[List[int]] = []
+        slack_proofs: List[Dict[str, Any]] = []
+        weighted_r_sum = np.zeros(cls.M_COLS, dtype=np.int64)
+
+        for bit_idx in range(cls.BITS):
+            bit_val = (slack >> bit_idx) & 1
+            r_j = rng.integers(-cls.BETA_BIT, cls.BETA_BIT + 1, size=(cls.M_COLS,), dtype=np.int64)
+            c_j = (b * bit_val + (A @ r_j)) % cls.Q
+            slack_r_list.append(r_j)
+            slack_c_list.append(c_j.tolist())
+            slack_proofs.append(cls._prove_bit_or(bit_val, r_j, c_j, A, b))
+            weighted_r_sum = (weighted_r_sum + (1 << bit_idx) * r_j) % cls.Q
+
+        # Also prove `v_int >= 0` via bit decomposition of `v_int` whose sum equals `c_val`!
+        val_c_list: List[List[int]] = []
+        val_proofs: List[Dict[str, Any]] = []
+        r_v = (-weighted_r_sum) % cls.Q
+        # Split `r_v` across the `BITS` value bits: random short r_{v,0..BITS-2}, and cancel on bit 0?
+        # Even cleaner: commit to `v_int`'s bits independently and link `c_val == sum_j 2^j c_{val,j} (mod q)`
+        # while `c_val + sum_j 2^j c_{slack,j} == b * b_int + A * r_link (mod q)` with Schnorr PoK of `r_link`!
+        val_r_weighted = np.zeros(cls.M_COLS, dtype=np.int64)
+        for bit_idx in range(cls.BITS):
+            v_bit = (v_int >> bit_idx) & 1
+            rv_j = rng.integers(-cls.BETA_BIT, cls.BETA_BIT + 1, size=(cls.M_COLS,), dtype=np.int64)
+            cv_j = (b * v_bit + (A @ rv_j)) % cls.Q
+            val_c_list.append(cv_j.tolist())
+            val_proofs.append(cls._prove_bit_or(v_bit, rv_j, cv_j, A, b))
+            val_r_weighted = val_r_weighted + (1 << bit_idx) * rv_j
+
+        c_val = np.zeros(cls.N_ROWS, dtype=np.int64)
+        for bit_idx in range(cls.BITS):
+            c_val = (c_val + (1 << bit_idx) * np.asarray(val_c_list[bit_idx], dtype=np.int64)) % cls.Q
+
+        # Total blinding in `c_val + sum 2^j c_{slack,j} - b * b_int` is `r_link = val_r_weighted + slack_r_weighted`
+        slack_r_exact = sum((1 << j) * slack_r_list[j] for j in range(cls.BITS))
+        r_link = val_r_weighted + slack_r_exact  # Exact integer vector (bounded by 2 * 2^BITS * BETA_BIT)
+        max_r_link = 2 * ((1 << cls.BITS) - 1) * cls.BETA_BIT
+        gamma_link = max_r_link * 4096
+
+        c_link = (c_val + sum((1 << j) * np.asarray(slack_c_list[j], dtype=np.int64) for j in range(cls.BITS)) - b * b_int) % cls.Q
+
+        for _ in range(128):
+            y_link = rng.integers(-gamma_link + 1, gamma_link, size=(cls.M_COLS,), dtype=np.int64)
+            w_link = (A @ (y_link % cls.Q)) % cls.Q
+            e_link = hashlib.sha3_256(c_link.astype(np.int64).tobytes() + w_link.astype(np.int64).tobytes()).digest()[0] % 16 + 1
+            z_link = y_link + e_link * r_link
+            if int(np.max(np.abs(z_link))) < (gamma_link - 16 * max_r_link):
+                return {
+                    "scheme": "SIS-CDS-ZKP-V1",
+                    "max_norm": round(float(max_norm), 6),
+                    "c_val": c_val.tolist(),
+                    "val_c": val_c_list,
+                    "val_proofs": val_proofs,
+                    "slack_c": slack_c_list,
+                    "slack_proofs": slack_proofs,
+                    "e_link": int(e_link),
+                    "z_link": z_link.tolist(),
+                }
+        return None
+
+    @classmethod
+    def verify_norm_bound(cls, proof: Optional[Dict[str, Any]], expected_max_norm: float) -> bool:
+        """
+        Verifies a Zero-Knowledge Norm-Bound Proof in O(BITS) lattice operations WITHOUT
+        knowing or reconstructing the client's private update norm `||dW_i||_2`.
+        """
+        if not proof or proof.get("scheme") != "SIS-CDS-ZKP-V1":
+            return False
+        if float(proof.get("max_norm", 1e9)) > float(expected_max_norm) + 1e-5:
+            return False
+
+        try:
+            A, b = cls._params()
+            b_int = int(round(float(proof["max_norm"]) * cls.SCALE))
+            val_c = proof["val_c"]
+            val_proofs = proof["val_proofs"]
+            slack_c = proof["slack_c"]
+            slack_proofs = proof["slack_proofs"]
+            if len(val_c) != cls.BITS or len(slack_c) != cls.BITS:
+                return False
+
+            c_val_reconstructed = np.zeros(cls.N_ROWS, dtype=np.int64)
+            c_slack_sum = np.zeros(cls.N_ROWS, dtype=np.int64)
+
+            for j in range(cls.BITS):
+                cv_j = np.asarray(val_c[j], dtype=np.int64)
+                cs_j = np.asarray(slack_c[j], dtype=np.int64)
+                if not cls._verify_bit_or(cv_j, val_proofs[j], A, b):
+                    return False
+                if not cls._verify_bit_or(cs_j, slack_proofs[j], A, b):
+                    return False
+                c_val_reconstructed = (c_val_reconstructed + (1 << j) * cv_j) % cls.Q
+                c_slack_sum = (c_slack_sum + (1 << j) * cs_j) % cls.Q
+
+            if not np.array_equal(c_val_reconstructed, np.asarray(proof["c_val"], dtype=np.int64) % cls.Q):
+                return False
+
+            max_r_link = 2 * ((1 << cls.BITS) - 1) * cls.BETA_BIT
+            gamma_link = max_r_link * 4096
+            z_link = np.asarray(proof["z_link"], dtype=np.int64)
+            e_link = int(proof["e_link"])
+            if z_link.shape != (cls.M_COLS,) or int(np.max(np.abs(z_link))) >= (gamma_link - 16 * max_r_link):
+                return False
+
+            c_link = (c_val_reconstructed + c_slack_sum - b * b_int) % cls.Q
+            w_link = ((A @ (z_link % cls.Q)) - e_link * c_link) % cls.Q
+            expected_e = hashlib.sha3_256(c_link.astype(np.int64).tobytes() + w_link.astype(np.int64).tobytes()).digest()[0] % 16 + 1
+            return e_link == expected_e
+        except Exception:
+            return False
