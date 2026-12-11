@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install Python dependencies first for layer caching
 COPY requirements.txt pyproject.toml ./
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt "streamlit>=1.30.0" "flwr>=1.7.0"
+    pip install --no-cache-dir -r requirements.txt "uvicorn>=0.29.0" "streamlit>=1.30.0" "flwr>=1.7.0"
 
 # Copy project source and create non-root runtime user
 COPY . .
@@ -21,7 +21,7 @@ RUN useradd -m -u 10001 qelvari && \
 
 USER qelvari
 
-EXPOSE 8501 9092
+EXPOSE 8000 8501 9092
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://localhost:8501/_stcore/health || exit 1

@@ -126,3 +126,76 @@ class AdversarialAttacks:
                 total_attacks += int(atk_x.shape[0])
 
         return round(evaded / max(1, total_attacks), 4)
+
+    @staticmethod
+    def attempt_gradient_inversion_dump(
+        observed_update: Dict[str, torch.Tensor],
+        private_reference_x: torch.Tensor,
+        top_neurons: int = 24,
+    ) -> Dict[str, object]:
+        """
+        Analytical First-Layer Gradient Inversion ("Silo Training Data Dump" — Boenisch / Phong DLG):
+        A curious or compromised Federated Coordinator inspects the raw first-layer weight & bias
+        deltas (`dW_0`, `db_0`) sent by an unmasked `FedAvg` client (`x_hat_h = dW_0[h, :] / db_0[h]`)
+        to reconstruct private institutional network flow records without ever touching the silo's disk.
+
+        `private_reference_x` is used strictly post-hoc to score how accurately the attacker's
+        blind reconstruction matched a real flow inside `Client 1 - Bank`.
+        """
+        w_key = next(
+            (k for k, v in observed_update.items() if k.endswith(".weight") and v.ndim == 2),
+            None,
+        )
+        if w_key is None:
+            return {
+                "max_cosine_similarity": 0.0,
+                "best_feature_mse": 99.0,
+                "dump_succeeded": False,
+                "reconstructed_preview": [],
+            }
+
+        b_key = w_key[:-7] + ".bias"
+        dW = observed_update[w_key].detach().cpu().float()
+        db = observed_update.get(b_key)
+
+        candidates = []
+        if db is not None and db.ndim == 1 and db.shape[0] == dW.shape[0]:
+            db_f = db.detach().cpu().float()
+            order = torch.argsort(torch.abs(db_f), descending=True)[:top_neurons]
+            for idx in order.tolist():
+                denom = float(db_f[idx].item())
+                if abs(denom) > 1e-8:
+                    candidates.append(dW[idx] / denom)
+        if not candidates:
+            row_norms = torch.norm(dW, dim=1)
+            order = torch.argsort(row_norms, descending=True)[:top_neurons]
+            for idx in order.tolist():
+                candidates.append(dW[idx])
+
+        cand_mat = torch.stack(candidates, dim=0)  # [K, D]
+        ref_x = private_reference_x.detach().cpu().float()
+        if ref_x.ndim == 1:
+            ref_x = ref_x.unsqueeze(0)
+
+        # Align feature dimension if needed
+        d_min = min(cand_mat.shape[1], ref_x.shape[1])
+        cand_norm = torch.nn.functional.normalize(cand_mat[:, :d_min], p=2, dim=1, eps=1e-8)
+        ref_norm = torch.nn.functional.normalize(ref_x[:, :d_min], p=2, dim=1, eps=1e-8)
+
+        # Cosine match between attacker's blind reconstruction and actual private silo flows
+        sim_matrix = torch.abs(cand_norm @ ref_norm.T)  # [K, N_ref]
+        best_flat = int(torch.argmax(sim_matrix).item())
+        best_k = best_flat // sim_matrix.shape[1]
+        best_n = best_flat % sim_matrix.shape[1]
+        max_cos = float(sim_matrix[best_k, best_n].item())
+
+        # Scale-normalized MSE on standardized flow vector
+        recon_vec = cand_norm[best_k] * torch.norm(ref_x[best_n, :d_min], p=2)
+        mse = float(torch.mean((recon_vec - ref_x[best_n, :d_min]) ** 2).item())
+
+        return {
+            "max_cosine_similarity": round(max_cos, 4),
+            "best_feature_mse": round(min(999.0, mse), 4),
+            "dump_succeeded": bool(max_cos >= 0.65),
+            "reconstructed_preview": [round(float(v), 3) for v in recon_vec[:6].tolist()],
+        }

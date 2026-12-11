@@ -218,12 +218,16 @@ class InstitutionalSuperNode:
         if self.is_compromised:
             if self.attack_type in ["model_scaling", "sign_flipping"]:
                 raw_update = AdversarialAttacks.apply_model_poisoning(raw_update, scale_factor=self.attack_scale)
+            elif self.attack_type == "backdoor" and abs(self.attack_scale - 1.0) > 1e-6:
+                raw_update = AdversarialAttacks.apply_model_poisoning(raw_update, scale_factor=self.attack_scale)
             elif self.attack_type == "adaptive_poisoning":
                 raw_update = AdversarialAttacks.apply_adaptive_norm_poisoning(
                     raw_update, target_norm=self.dp_engine.clipping_norm
                 )
 
-        if self.dp_enabled and not used_per_sample_dp and not (self.is_compromised and self.attack_type == "model_scaling"):
+        if self.dp_enabled and not used_per_sample_dp and not (
+            self.is_compromised and self.attack_type in ["model_scaling", "adaptive_poisoning", "backdoor"]
+        ):
             protected_update, pre_clip_norm = self.dp_engine.perturb_update(
                 raw_update, sparsify=self.sparsify, sparsity_ratio=self.sparsity_ratio
             )

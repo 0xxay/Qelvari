@@ -432,39 +432,132 @@ def parse_pcap_bytes(raw_bytes: bytes, dataset_name: str = "unsw") -> pd.DataFra
     return _flows_to_dataframe(list(flow_table.values()), dataset_name=dataset_name)
 
 
+def _parse_iso_ts(val: Any) -> Optional[float]:
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    elif len(s) >= 5 and (s[-5] in ("+", "-")) and ":" not in s[-5:]:
+        # Normalize Suricata `+0530` -> `+05:30` for Python ISO parser
+        s = s[:-2] + ":" + s[-2:]
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def _pick_int(d1: Dict[str, Any], d2: Dict[str, Any], keys: Tuple[str, ...], default: int) -> int:
+    for k in keys:
+        if k in d1 and d1[k] is not None:
+            return int(d1[k])
+        if k in d2 and d2[k] is not None:
+            return int(d2[k])
+    return default
+
+
 def parse_zeek_suricata_json_bytes(raw_bytes: bytes, dataset_name: str = "unsw") -> pd.DataFrame:
-    """Ingests Suricata EVE JSON / Zeek `conn.log` JSON or JSON-Lines into Qelvari flow schemas."""
+    """Ingests Suricata EVE JSON (`eve.json`) / Zeek `conn.log` JSON or JSON-Lines into Qelvari flow schemas."""
     text = raw_bytes.decode("utf-8", errors="replace").strip()
     if not text:
         raise ValueError("Uploaded JSON/log file is empty.")
 
-    records: List[Dict[str, Any]] = []
+    raw_records: List[Dict[str, Any]] = []
     if text.startswith("["):
         parsed = json.loads(text)
-        records = parsed if isinstance(parsed, list) else [parsed]
+        raw_records = parsed if isinstance(parsed, list) else [parsed]
     else:
         for line in text.splitlines():
             line = line.strip()
-            if line.startswith("{"):
-                records.append(json.loads(line))
+            if not line.startswith("{"):
+                continue
+            try:
+                raw_records.append(json.loads(line))
+            except Exception:
+                continue
 
-    if not records:
+    if not raw_records:
         raise ValueError("No valid Suricata/Zeek JSON flow records found.")
 
+    # Filter out non-flow Suricata daemon telemetry (`stats`, `engine`, `fileinfo`) when IP records exist
+    non_flow_types = {"stats", "engine", "packetinfo", "fileinfo", "anomaly"}
+    ip_records = [
+        r for r in raw_records
+        if isinstance(r, dict)
+        and str(r.get("event_type", "")).lower() not in non_flow_types
+        and (r.get("src_ip") or r.get("id.orig_h") or r.get("dest_ip") or r.get("id.resp_h"))
+    ]
+    records = ip_records if ip_records else [r for r in raw_records if isinstance(r, dict)]
+    if not records:
+        raise ValueError("No network flow records with IP endpoints found in EVE/Zeek log.")
+
+    # Prefer `flow` / `alert` / `drop` records when duplicate `flow_id` app-layer events exist
+    flow_ids_with_summary = {
+        r.get("flow_id")
+        for r in records
+        if r.get("flow_id") is not None and str(r.get("event_type", "")).lower() in {"flow", "netflow", "alert", "drop"}
+    }
+    deduped: List[Dict[str, Any]] = []
+    seen_fids = set()
+    for r in records:
+        fid = r.get("flow_id")
+        ev_t = str(r.get("event_type", "flow")).lower()
+        if fid is not None and fid in flow_ids_with_summary:
+            if ev_t not in {"flow", "netflow", "alert", "drop"}:
+                continue
+            if (fid, ev_t) in seen_fids and ev_t == "flow":
+                continue
+            seen_fids.add((fid, ev_t))
+        deduped.append(r)
+
     flows: List[Dict[str, Any]] = []
-    for idx, rec in enumerate(records[:400]):
+    for idx, rec in enumerate(deduped[-400:]):
         flow_obj = rec.get("flow", {}) if isinstance(rec.get("flow"), dict) else {}
+        tcp_obj = rec.get("tcp", {}) if isinstance(rec.get("tcp"), dict) else {}
+
         src_ip = str(rec.get("src_ip") or rec.get("id.orig_h") or "10.0.0.10")
         dst_ip = str(rec.get("dest_ip") or rec.get("dst_ip") or rec.get("id.resp_h") or "10.0.0.20")
-        sport = int(rec.get("src_port") or rec.get("id.orig_p") or 49152)
-        dport = int(rec.get("dest_port") or rec.get("dst_port") or rec.get("id.resp_p") or 80)
+        sport = _pick_int(rec, flow_obj, ("src_port", "id.orig_p"), 49152)
+        dport = _pick_int(rec, flow_obj, ("dest_port", "dst_port", "id.resp_p"), 80)
         proto = str(rec.get("proto") or "tcp").lower()
-        dur = float(rec.get("duration") or flow_obj.get("age") or 0.25)
-        spkts = int(rec.get("orig_pkts") or flow_obj.get("pkts_toserver") or 6)
-        dpkts = int(rec.get("resp_pkts") or flow_obj.get("pkts_toclient") or 4)
-        sbytes = int(rec.get("orig_ip_bytes") or rec.get("orig_bytes") or flow_obj.get("bytes_toserver") or spkts * 120)
-        dbytes = int(rec.get("resp_ip_bytes") or rec.get("resp_bytes") or flow_obj.get("bytes_toclient") or dpkts * 240)
-        t0 = float(idx) * 0.5
+
+        # Compute sub-second duration accurately from Suricata ISO timestamps when available
+        ts_start = _parse_iso_ts(flow_obj.get("start")) or _parse_iso_ts(rec.get("timestamp"))
+        ts_end = _parse_iso_ts(flow_obj.get("end"))
+        if rec.get("duration") is not None:
+            dur = float(rec["duration"])
+        elif ts_start is not None and ts_end is not None and ts_end >= ts_start:
+            raw_age = float(flow_obj.get("age", 0.0) or 0.0)
+            iso_span = ts_end - ts_start
+            dur = iso_span if iso_span > 0 else (raw_age if raw_age > 0 else 0.002)
+        elif flow_obj.get("age") is not None:
+            raw_age = float(flow_obj["age"])
+            dur = raw_age if raw_age > 0 else 0.002
+        else:
+            dur = 0.25
+
+        spkts = _pick_int(rec, flow_obj, ("orig_pkts", "pkts_toserver"), 6)
+        dpkts = _pick_int(rec, flow_obj, ("resp_pkts", "pkts_toclient"), 4)
+        sbytes = _pick_int(rec, flow_obj, ("orig_ip_bytes", "orig_bytes", "bytes_toserver"), max(40, spkts * 60))
+        dbytes = _pick_int(rec, flow_obj, ("resp_ip_bytes", "resp_bytes", "bytes_toclient"), dpkts * 240)
+
+        flags_hex = str(tcp_obj.get("tcp_flags", "")).strip()
+        flags_mask = int(flags_hex, 16) if flags_hex and all(c in "0123456789abcdefABCDEF" for c in flags_hex) else 0
+        fin_flag = bool(tcp_obj.get("fin")) or bool(flags_mask & 0x01)
+        syn_flag = bool(tcp_obj.get("syn")) or bool(flags_mask & 0x02) or (proto == "tcp")
+        rst_flag = bool(tcp_obj.get("rst")) or bool(flags_mask & 0x04)
+        psh_flag = bool(tcp_obj.get("psh")) or bool(flags_mask & 0x08) or (sbytes > 200 and dpkts > 0)
+        ack_flag = bool(tcp_obj.get("ack")) or bool(flags_mask & 0x10) or (dpkts > 0 and not rst_flag)
+        urg_flag = bool(tcp_obj.get("urg")) or bool(flags_mask & 0x20)
+
+        # Infer realistic TTL signature when Suricata flow mode omits IP header TTL
+        is_unanswered_or_rst_probe = (dpkts == 0) or (rst_flag and dpkts <= 2 and dbytes <= 120 and spkts <= 6)
+        default_sttl = 254 if is_unanswered_or_rst_probe else 64
+        sttl = int(rec["sttl"]) if rec.get("sttl") is not None else default_sttl
+        dttl = int(rec["dttl"]) if rec.get("dttl") is not None else (60 if (dpkts > 0 and not rst_flag) else 0)
+
+        t0 = ts_start if ts_start is not None else float(idx) * 0.5
         flows.append({
             "src_ip": src_ip,
             "dst_ip": dst_ip,
@@ -477,24 +570,24 @@ def parse_zeek_suricata_json_bytes(raw_bytes: bytes, dataset_name: str = "unsw")
             "dpkts": max(0, dpkts),
             "sbytes": max(40, sbytes),
             "dbytes": max(0, dbytes),
-            "sttl": int(rec.get("sttl", 64)),
-            "dttl": int(rec.get("dttl", 64 if dpkts > 0 else 0)),
+            "sttl": sttl,
+            "dttl": dttl,
             "swin": 255 if proto == "tcp" else 0,
-            "dwin": 255 if (proto == "tcp" and dpkts > 0) else 0,
+            "dwin": 255 if (proto == "tcp" and dpkts > 0 and not rst_flag) else 0,
             "sseq": 1000 + idx,
             "dseq": 2000 + idx if dpkts > 0 else 0,
-            "fwd_ts": np.linspace(t0, t0 + max(1e-4, dur), max(1, min(spkts, 10))).tolist(),
-            "bwd_ts": np.linspace(t0, t0 + max(1e-4, dur), max(1, min(max(1, dpkts), 10))).tolist() if dpkts > 0 else [],
-            "fwd_lens": [max(40, sbytes // max(1, spkts))] * max(1, min(spkts, 10)),
-            "bwd_lens": [max(40, dbytes // max(1, dpkts))] * max(1, min(dpkts, 10)) if dpkts > 0 else [],
+            "fwd_ts": np.linspace(t0, t0 + max(1e-4, dur), max(1, min(max(1, spkts), 64))).tolist(),
+            "bwd_ts": np.linspace(t0, t0 + max(1e-4, dur), max(1, min(max(1, dpkts), 64))).tolist() if dpkts > 0 else [],
+            "fwd_lens": [max(40, sbytes // max(1, spkts))] * max(1, min(max(1, spkts), 10)),
+            "bwd_lens": [max(40, dbytes // max(1, dpkts))] * max(1, min(max(1, dpkts), 10)) if dpkts > 0 else [],
             "fwd_hdr": max(1, spkts) * 40,
             "bwd_hdr": max(0, dpkts) * 40,
-            "fin_cnt": 1 if dpkts > 0 else 0,
-            "syn_cnt": 1,
-            "rst_cnt": 0,
-            "psh_cnt": 1 if sbytes > 200 else 0,
-            "ack_cnt": 1 if dpkts > 0 else 0,
-            "urg_cnt": 0,
+            "fin_cnt": 1 if (fin_flag and not rst_flag) else 0,
+            "syn_cnt": max(1, spkts // 4) if (dpkts == 0 and spkts >= 20) else (1 if syn_flag else 0),
+            "rst_cnt": 1 if rst_flag else 0,
+            "psh_cnt": 1 if psh_flag else 0,
+            "ack_cnt": 1 if ack_flag else 0,
+            "urg_cnt": 1 if urg_flag else 0,
         })
 
     return _flows_to_dataframe(flows, dataset_name=dataset_name)

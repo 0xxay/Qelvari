@@ -25,18 +25,21 @@ from src.federated_runner import run_federated_experiment
 from src.models import predict_flows_from_dataframe, resolve_dataset_checkpoint
 from src.server import CentralFederatedServer
 from src.soc_engine import build_sample_pcap_bytes, ingest_flow_upload
+from src.suricata_bridge import SuricataBridgeEngine, resolve_default_eve_path
+from src.redteam_wargame import run_comparative_wargame
 
 
 app = FastAPI(
     title="Qelvari — Post-Quantum Privacy-Preserving Federated IDS",
-    version="2.6.0",
+    version="2.7.0",
     description=(
         "Cross-silo federated intrusion detection with Opacus RDP, Post-Quantum SecAgg+ "
-        "(ML-KEM-768, RLWE-256, Ajtai SIS, ML-DSA, Lattice ZKPs), PCAP/Zeek SOC scanning, XAI, and drift detection."
+        "(ML-KEM-768, RLWE-256, Ajtai SIS, ML-DSA, Lattice ZKPs), Live Suricata NIDS/SIEM Bridge, PCAP/Zeek SOC scanning, XAI, and drift detection."
     ),
 )
 
 _SESSION_LOCKS: Dict[str, threading.Lock] = {}
+_SURICATA_BRIDGES: Dict[Tuple[str, str], SuricataBridgeEngine] = {}
 _GLOBAL_LOCK = threading.Lock()
 _RATE_BUCKETS: Dict[str, Deque[float]] = collections.defaultdict(collections.deque)
 _SAFE_SESSION_RE = re.compile(r"^[a-zA-Z0-9_-]{4,48}$")
@@ -308,7 +311,7 @@ def download_sample_pcap() -> Response:
 
 @app.get("/api/health")
 def health_check() -> dict:
-    return {"status": "ok", "service": "qelvari", "version": "2.6.0", "storage": str(get_storage_root())}
+    return {"status": "ok", "service": "qelvari", "version": "2.7.0", "storage": str(get_storage_root())}
 
 
 @app.get("/api/state")
@@ -476,3 +479,69 @@ async def scan_flows_api(
         "mitigation_rules": mitigation_rules,
         "rows": verdicts_df.to_dict(orient="records"),
     }
+
+
+def _get_suricata_bridge(dataset_name: str = "unsw", client_id: int = 0) -> SuricataBridgeEngine:
+    ds = "cicids" if dataset_name.lower() == "cicids" else "unsw"
+    eve_key = str(resolve_default_eve_path())
+    key = (eve_key, ds)
+    with _GLOBAL_LOCK:
+        bridge = _SURICATA_BRIDGES.get(key)
+        if bridge is None:
+            bridge = SuricataBridgeEngine(dataset_name=ds, client_id=client_id)
+            _SURICATA_BRIDGES[key] = bridge
+        return bridge
+
+
+@app.get("/api/suricata/status")
+def suricata_bridge_status(dataset: str = "unsw") -> dict:
+    """Returns live Suricata NIDS daemon status, `eve.json` byte offset, dynamic rules, & SIEM telemetry."""
+    bridge = _get_suricata_bridge(dataset)
+    return bridge.status_snapshot()
+
+
+@app.post("/api/suricata/poll")
+def suricata_bridge_poll(
+    dataset_name: str = Form("unsw"),
+    from_start: bool = Form(False),
+    mia_defense: bool = Form(False),
+) -> dict:
+    """Polls newly appended Suricata `eve.json` flows, runs PyTorch + XAI, reloads rules, & emits SIEM logs."""
+    bridge = _get_suricata_bridge(dataset_name)
+    return bridge.poll_once(from_start=from_start, mia_defense=mia_defense)
+
+
+@app.get("/api/suricata/export-siem")
+def suricata_export_siem(format: str = "ecs", dataset: str = "unsw") -> Response:
+    """Exports live SOC / SIEM feeds (`ecs` NDJSON, `cef` Syslog, `stix` 2.1 JSON, or dynamic Suricata `rules`)."""
+    bridge = _get_suricata_bridge(dataset)
+    content, media_type, fname = bridge.export_siem_payload(format)
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+class WargameRequest(BaseModel):
+    dataset_name: str = Field(default="unsw", pattern="^(unsw|cicids)$")
+    attack_type: str = Field(
+        default="model_scaling",
+        pattern="^(model_scaling|adaptive_poisoning|label_flipping|backdoor)$",
+    )
+    compromised_client_id: int = Field(default=2, ge=0, le=4)
+    live_suricata: bool = True
+
+
+@app.post("/api/wargame")
+def execute_wargame_api(req: WargameRequest, request: Request) -> dict:
+    """Runs head-to-head Normal FedAvg vs Qelvari + Suricata war-game across Data Dump, Poisoning, & Covert C2."""
+    _enforce_rate_limit(request)
+    with _GLOBAL_LOCK:
+        return run_comparative_wargame(
+            dataset_name=req.dataset_name,
+            attack_type=req.attack_type,
+            compromised_client_id=req.compromised_client_id,
+            rounds=2,
+            live_suricata=req.live_suricata,
+        )

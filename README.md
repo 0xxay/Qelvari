@@ -51,6 +51,8 @@ Participating organizations collaboratively train deep neural intrusion detector
    - Supports fast single-process simulation (`src.federated_runner`) and multi-container TCP/gRPC federation via **Flower (`flwr`)** where each silo mounts only its own private `.npz` partition (`docker-compose.multinode.yml`).
 7. **Interactive 3D Web Console & Live Flow Scanner (`app/main.py`, `public/index.html`, `dashboard/app.py`):**
    - FastAPI + Three.js WebGL dark/light web console on Vercel Fluid Compute plus a 5-view local Streamlit dashboard with real-time `.pt` flow scanning and SHA-256 Merkle chain verification.
+8. **Live Suricata NIDS / Multi-SIEM Bridge & Comparative Red-Team War-Game (`src/suricata_bridge.py`, `src/redteam_wargame.py`):**
+   - Closed-loop sidecar tailing live `/var/log/suricata/eve.json` traffic, synthesizing deduplicated `qelvari_dynamic.rules` (`sid:9400001+`) with zero-downtime `suricatasc` / `SIGUSR2` hot-reload, exporting **Elastic `ECS 8.11` NDJSON**, **ArcSight/QRadar/Sentinel `CEF:0` Syslog**, and **OASIS `STIX 2.1` Threat Bundles**, plus a head-to-head **Normal `FedAvg` vs. Qelvari** war-game testing first-layer `dW/db` gradient data dumps, backdoor trojans, and covert TLS C2 exfiltration.
 
 ---
 
@@ -59,11 +61,13 @@ Participating organizations collaboratively train deep neural intrusion detector
 ```text
 Qelvari/
 ├── app/
-│   └── main.py                   # FastAPI ASGI backend for Vercel Fluid Compute
+│   └── main.py                   # FastAPI ASGI backend for Vercel Fluid Compute & local SOC API
 ├── public/
-│   ├── index.html                # Dark/Light 3D WebGL & SOC Telemetry Console
+│   ├── index.html                # Dark/Light 3D WebGL, Live Suricata Stream & War-Game Console
 │   ├── qelvari-logo.png          # Official Qelvari emblem
 │   └── Qelvari_User_Guide.pdf    # Downloadable PDF User Guide
+├── deploy/
+│   └── suricata/                 # Turnkey Suricata 7 overlay, WSL2/Ubuntu installer & systemd unit
 ├── dashboard/
 │   └── app.py                    # Local 5-view Streamlit Command Center
 ├── src/
@@ -72,8 +76,10 @@ Qelvari/
 │   ├── models.py                 # MLP, 1D ResNet, 8-Token Attention, Autoencoder + dataset .pt
 │   ├── pqc.py                    # Post-Quantum ML-KEM-768, RLWE-256 HE, Ajtai SIS, ML-DSA & ZKPs
 │   ├── privacy.py                # Opacus DP-SGD, SecAgg+, Lattice/Pedersen Commitments, HE, LDP
-│   ├── soc_engine.py             # Raw PCAP/Zeek parser, Gradient x Input XAI, Suricata rules & PSI drift
-│   ├── attacks.py                # Scaling, Adaptive Norm, Label Flipping & Backdoor + ASR
+│   ├── soc_engine.py             # Raw PCAP/Zeek/EVE parser, Gradient x Input XAI, rules & PSI drift
+│   ├── suricata_bridge.py        # Live Suricata eve.json tailer, suricatasc hot-reload & ECS/CEF/STIX
+│   ├── redteam_wargame.py        # Comparative FedAvg vs Qelvari war-game (Data Dump, Backdoor & C2)
+│   ├── attacks.py                # Scaling, Adaptive Norm, Label Flip, Backdoor & dW/db Gradient Dump
 │   ├── defenses.py               # Adaptive Multi-Krum, FLAME, Fine-Pruning, Cosine, Reputation
 │   ├── client.py                 # InstitutionalSuperNode edge executor (FedPer + Class-Balanced DP)
 │   ├── server.py                 # CentralFederatedServer (ZKP Blinded SecAgg+ & ML-DSA audit ledger)
@@ -83,11 +89,13 @@ Qelvari/
 │   ├── test_f1_f8_features.py    # PCAP/Zeek, XAI/Drift, Multi-Class, FedPer, Pruning, ZKP, SSE & 429 tests
 │   ├── test_pipeline.py          # Dataset, model, zero-leakage scaler, SecAgg+ & defense tests
 │   ├── test_pqc_upgrades.py      # Post-Quantum ML-KEM, RLWE-256, Ajtai SIS & ML-DSA tests
-│   └── test_security_upgrades.py # Opacus RDP, Top-k energy, Pedersen, Paillier, Audit & ASR tests
+│   ├── test_security_upgrades.py # Opacus RDP, Top-k energy, Pedersen, Paillier, Audit & ASR tests
+│   └── test_suricata_siem_bridge.py # Live EVE parsing, dynamic rules, UDP CEF, ECS, STIX & war-game tests
 ├── Dockerfile                    # Non-root hardened container with HEALTHCHECK
 ├── docker-compose.yml            # Quick single-server + dashboard stack
 ├── docker-compose.multinode.yml  # 7-container isolated Flower gRPC cross-silo topology
-├── pyproject.toml                # PEP 621 installable package config
+├── docker-compose.suricata.yml   # Real-time Suricata 7 NIDS + Qelvari SOC appliance stack
+├── pyproject.toml                # PEP 621 installable package config (v2.7.0)
 └── requirements.txt              # Runtime dependencies
 ```
 
@@ -128,3 +136,17 @@ python -m src.federated_runner --dataset unsw --model autoencoder --no_dp --roun
 docker compose -f docker-compose.multinode.yml up --build
 ```
 Each of the 5 institutional containers mounts **only** its own read-only silo partition (`client_0.npz` .. `client_4.npz`) and communicates with `qelvari_grpc_server:9092` over Flower gRPC.
+
+### Step 5: Deploy Live Suricata NIDS + SIEM Sidecar & Run Red-Team War-Game
+```bash
+# Containerized Suricata 7 + Qelvari SOC Appliance:
+docker compose -f docker-compose.suricata.yml up --build
+
+# Or on Ubuntu 24.04 / WSL2 with native Suricata + zero-downtime suricatasc rule hot-reload:
+sudo bash deploy/suricata/install_wsl_suricata.sh .
+sudo bash deploy/suricata/start_live_sensor.sh eth0 .
+python -m src.suricata_bridge --eve /var/log/suricata/eve.json --rules /var/lib/suricata/rules/qelvari_dynamic.rules
+
+# Execute Comparative War-Game (Normal FedAvg vs. Qelvari across Data Dump, Backdoor & Covert C2):
+python -m src.redteam_wargame --attack backdoor --live-suricata
+```

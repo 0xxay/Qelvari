@@ -1035,10 +1035,33 @@
       <div class="wrap">
         <div class="sec-head" style="margin-top:34px;">
           <div>
-            <h1 style="font-size:clamp(2rem, 3.4vw, 2.75rem);">Live Network Flow &amp; PCAP Scanner</h1>
-            <p>Classify raw Wireshark <code>.pcap</code>/<code>.pcapng</code> captures, Suricata/Zeek JSON logs, or UNSW-NB15 / CICIDS2017 CSVs using dataset-matched global checkpoints, <code>Gradient × Input</code> XAI, and PSI concept-drift monitoring.</p>
+            <h1 style="font-size:clamp(2rem, 3.4vw, 2.75rem);">Live Network Flow &amp; Suricata NIDS Scanner</h1>
+            <p>Stream live Suricata <code>eve.json</code> telemetry with closed-loop <code>qelvari_dynamic.rules</code> hot-reload and ECS/CEF/STIX 2.1 SIEM export, or upload Wireshark <code>.pcap</code> / Zeek / CSV captures.</p>
           </div>
           <a class="btn-pill btn-ghost btn-sm" href="/api/sample-pcap" download="qelvari_sample_capture.pcap">Download Sample .pcap</a>
+        </div>
+
+        <div class="panel" style="margin-bottom:18px; border-color:var(--accent-ring);">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              <h3 style="margin:0; font-size:15.5px;">Live Suricata NIDS &amp; SIEM Co-Processor</h3>
+              <span id="suri-badge" class="badge mono">CHECKING SENSOR...</span>
+              <span id="suri-eve-path" class="mono" style="font-size:11.5px; color:var(--ink-muted);">/var/log/suricata/eve.json</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <button id="btn-suri-poll" class="btn-pill btn-solid btn-sm" onclick="pollSuricataLive(true)">Poll Live eve.json</button>
+              <button id="btn-suri-stream" class="btn-pill btn-ghost btn-sm" onclick="toggleSuricataAutoStream()">Auto-Stream (2s): OFF</button>
+              <a class="btn-pill btn-ghost btn-sm" href="/api/suricata/export-siem?format=ecs" download>ECS JSONL</a>
+              <a class="btn-pill btn-ghost btn-sm" href="/api/suricata/export-siem?format=cef" download>CEF Syslog</a>
+              <a class="btn-pill btn-ghost btn-sm" href="/api/suricata/export-siem?format=stix" download>STIX 2.1</a>
+            </div>
+          </div>
+          <div class="mono" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:10px; font-size:12px; color:var(--ink-sec);">
+            <div>EVE Flows Tailed: <strong id="suri-flows" style="color:var(--ink);">0</strong></div>
+            <div>AI Intrusions: <strong id="suri-intrusions" style="color:var(--danger);">0</strong></div>
+            <div>Dynamic Rules (sid:9400001+): <strong id="suri-rules" style="color:var(--accent);">0</strong></div>
+            <div>Hot Reloads: <strong id="suri-reloads" style="color:var(--ink);">0 (none)</strong></div>
+          </div>
         </div>
 
         <div class="panel" style="margin-bottom:20px;">
@@ -1116,6 +1139,34 @@
         </div>
 
         <div id="def-alert" class="verdict-banner"></div>
+
+        <div class="panel" style="margin-bottom:24px; border-color:var(--accent-ring);">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px; margin-bottom:14px;">
+            <div>
+              <h3 style="margin:0 0 4px;">Multi-Stage Red-Team War-Game: Normal FL vs. Qelvari + Suricata</h3>
+              <p style="font-size:13px; margin:0; color:var(--ink-sec);">
+                Executes Silo Gradient Data Dump (<code>dW/db</code>), Supply-Chain Poisoning on a compromised institution, and Zero-Signature Covert TLS C2 Exfiltration (0 static Suricata rules) side-by-side.
+              </p>
+            </div>
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+              <select id="wg-attack" style="min-width:220px;">
+                <option value="model_scaling">Model Poisoning (-25x Scaling)</option>
+                <option value="adaptive_poisoning">Stealth Norm-Bounded Poisoning</option>
+                <option value="label_flipping">Insider Data Poisoning (Label Flip)</option>
+                <option value="backdoor">Golden-Key Neural Backdoor Trojan</option>
+              </select>
+              <select id="wg-badcid" style="min-width:190px;">
+                <option value="0">Client 1 - Bank</option>
+                <option value="1">Client 2 - Hospital</option>
+                <option value="2" selected>Client 3 - Enterprise</option>
+                <option value="3">Client 4 - Government</option>
+                <option value="4">Client 5 - Cloud Provider</option>
+              </select>
+              <button id="btn-wargame" class="btn-pill btn-solid btn-sm" onclick="runWargame()">Run Comparative War-Game</button>
+            </div>
+          </div>
+          <div id="wargame-results" style="display:none; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:16px; margin-top:14px;"></div>
+        </div>
 
         <div class="panel" style="margin-bottom:24px;">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
@@ -1725,16 +1776,23 @@
       }
     }
 
+    let suriStreamTimer = null;
+
     function drawScanRows(rows) {
-      const cols = ['Flow_Index', 'Verdict', 'Predicted_Class', 'Threat_Confidence', 'Primary_Anomaly_Signal', 'XAI_Top_Attribution', 'Mitigation_Action'];
+      const has5Tuple = rows.length > 0 && Boolean(rows[0].Endpoint_5Tuple);
+      const cols = has5Tuple
+        ? ['Flow_Index', 'Endpoint_5Tuple', 'Verdict', 'Predicted_Class', 'Threat_Confidence', 'Primary_Anomaly_Signal', 'XAI_Top_Attribution', 'Mitigation_Action']
+        : ['Flow_Index', 'Verdict', 'Predicted_Class', 'Threat_Confidence', 'Primary_Anomaly_Signal', 'XAI_Top_Attribution', 'Mitigation_Action'];
       document.querySelector('#tbl-scan thead').innerHTML = '<tr>' + cols.map(c => `<th>${c.replace(/_/g, ' ')}</th>`).join('') + '</tr>';
       document.querySelector('#tbl-scan tbody').innerHTML = rows.map(r => {
         const isAtk = r.Verdict === 'INTRUSION';
         const badge = isAtk ? '<span class="badge badge-err">INTRUSION</span>' : '<span class="badge badge-ok">BENIGN</span>';
         const conf = Number(r.Threat_Confidence || 0);
         const w = Math.min(100, Math.max(4, Math.round(conf * 100)));
+        const epCell = has5Tuple ? `<td style="font-size:11.5px;"><code>${r.Endpoint_5Tuple || '-'}</code></td>` : '';
         return `<tr class="mono">
           <td>#${r.Flow_Index}</td>
+          ${epCell}
           <td>${badge}</td>
           <td style="font-family:'Plus Jakarta Sans',sans-serif; font-weight:600;">${r.Predicted_Class}</td>
           <td>
@@ -1748,6 +1806,141 @@
           <td style="font-size:11.5px;">${r.Mitigation_Action || '-'}</td>
         </tr>`;
       }).join('');
+    }
+
+    function renderSuricataSnapshot(snap, notify = false) {
+      if (!snap) return;
+      const badge = document.getElementById('suri-badge');
+      const daemon = snap.suricata_daemon || {};
+      if (daemon.running) {
+        badge.className = 'badge badge-ok mono';
+        badge.textContent = `SURICATA LIVE (PID ${(daemon.pids || [])[0] || ''})`;
+      } else if (snap.eve_exists) {
+        badge.className = 'badge badge-warn mono';
+        badge.textContent = 'EVE LOG READY';
+      } else {
+        badge.className = 'badge mono';
+        badge.textContent = 'STANDBY / CLOUD DEMO';
+      }
+      document.getElementById('suri-eve-path').textContent = `${snap.eve_path || '/var/log/suricata/eve.json'} (${snap.eve_size_bytes || 0} B)`;
+      document.getElementById('suri-flows').textContent = snap.total_flows_ingested || 0;
+      document.getElementById('suri-intrusions').textContent = snap.total_intrusions_flagged || 0;
+      document.getElementById('suri-rules').textContent = snap.active_dynamic_rules_count || 0;
+      document.getElementById('suri-reloads').textContent = `${snap.suricata_reloads_triggered || 0} (${snap.last_reload_method || 'none'})`;
+
+      if (Array.isArray(snap.rows) && snap.rows.length > 0) {
+        lastScanRows = snap.rows;
+        document.getElementById('scan-empty').style.display = 'none';
+        document.getElementById('scan-actions').style.display = 'block';
+        document.getElementById('scan-table-wrap').style.display = 'block';
+        drawScanRows(lastScanRows);
+      }
+      if (Array.isArray(snap.active_dynamic_rules) && snap.active_dynamic_rules.length > 0) {
+        document.getElementById('scan-rules-panel').style.display = 'block';
+        document.getElementById('scan-rules-code').textContent = snap.active_dynamic_rules.join('\n\n');
+      }
+      if (notify) {
+        showToast(`Suricata poll: +${snap.new_flows_in_poll || 0} flows · ${snap.total_intrusions_flagged || 0} intrusions · ${snap.active_dynamic_rules_count || 0} dynamic rules`);
+      }
+    }
+
+    async function refreshSuricataStatus() {
+      try {
+        const ds = document.getElementById('cfg-dataset')?.value || 'unsw';
+        const r = await fetch(`/api/suricata/status?dataset=${encodeURIComponent(ds)}`);
+        if (r.ok) renderSuricataSnapshot(await r.json(), false);
+      } catch (_) {}
+    }
+
+    async function pollSuricataLive(manual = false) {
+      try {
+        const fd = new FormData();
+        fd.append('dataset_name', document.getElementById('cfg-dataset')?.value || 'unsw');
+        fd.append('mia_defense', document.getElementById('scan-mia')?.checked || false);
+        const r = await fetch('/api/suricata/poll', { method: 'POST', body: fd });
+        if (!r.ok) throw new Error(await r.text());
+        renderSuricataSnapshot(await r.json(), manual);
+      } catch (e) {
+        if (manual) showToast('Suricata poll error: ' + e.message, true);
+      }
+    }
+
+    function toggleSuricataAutoStream() {
+      const btn = document.getElementById('btn-suri-stream');
+      if (suriStreamTimer) {
+        clearInterval(suriStreamTimer);
+        suriStreamTimer = null;
+        btn.textContent = 'Auto-Stream (2s): OFF';
+        btn.classList.remove('btn-solid');
+        btn.classList.add('btn-ghost');
+      } else {
+        pollSuricataLive(true);
+        suriStreamTimer = setInterval(() => pollSuricataLive(false), 2000);
+        btn.textContent = 'Auto-Stream (2s): LIVE';
+        btn.classList.remove('btn-ghost');
+        btn.classList.add('btn-solid');
+      }
+    }
+
+    setTimeout(refreshSuricataStatus, 600);
+
+    async function runWargame() {
+      const btn = document.getElementById('btn-wargame');
+      const box = document.getElementById('wargame-results');
+      btn.disabled = true;
+      btn.textContent = 'Running War-Game (~10s)...';
+      try {
+        const res = await fetch('/api/wargame', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Qelvari-Session': QELVARI_SID },
+          body: JSON.stringify({
+            dataset_name: document.getElementById('cfg-dataset')?.value || 'unsw',
+            attack_type: document.getElementById('wg-attack').value,
+            compromised_client_id: Number(document.getElementById('wg-badcid').value),
+            live_suricata: true
+          })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const d = await res.json();
+        const dump = d.gradient_data_dump;
+        const base = d.normal_federated_baseline;
+        const qel = d.qelvari_protected_mesh;
+        const suri = d.live_suricata_immunization || {};
+
+        box.style.display = 'grid';
+        box.innerHTML = `
+          <div class="panel" style="border-color:rgba(239,68,68,0.45); background:rgba(239,68,68,0.04);">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+              <strong style="color:var(--danger);">WITHOUT Qelvari (Normal FedAvg + Static Suricata)</strong>
+              <span class="badge badge-err mono">COMPROMISED</span>
+            </div>
+            <div class="mono" style="font-size:12px; display:grid; gap:7px;">
+              <div>1. Bank Data Dump (<code>dW/db</code>): <strong style="color:var(--danger);">LEAKED (cos=${dump.normal_fedavg.cosine_similarity})</strong></div>
+              <div>2. Compromised Silo Quarantine: <strong style="color:var(--danger);">NONE (0 Isolated)</strong></div>
+              <div>3. Global IDS Accuracy / Recall: <strong>${pct(base.global_accuracy)} / ${pct(base.global_recall)}</strong></div>
+              <div>4. Covert TLS C2 Caught: <strong style="color:var(--danger);">${base.covert_c2_detection.c2_flows_caught}/${base.covert_c2_detection.c2_flows_total} (${base.covert_c2_detection.c2_flows_evaded} EXFILTRATED)</strong></div>
+            </div>
+          </div>
+          <div class="panel" style="border-color:var(--accent-ring); background:var(--accent-soft);">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+              <strong style="color:var(--accent);">WITH Qelvari (Byzantine + PQC/DP + Dynamic Suricata)</strong>
+              <span class="badge badge-ok mono">IMMUNIZED</span>
+            </div>
+            <div class="mono" style="font-size:12px; display:grid; gap:7px;">
+              <div>1. Bank Data Dump (<code>SecAgg+ + DP</code>): <strong style="color:var(--accent);">BLOCKED (cos=${dump.qelvari_protected.wire_secagg_cosine_similarity})</strong></div>
+              <div>2. Quarantined Silos: <strong style="color:var(--accent);">${(qel.quarantined_silos || []).join(', ') || ('Pruned ' + qel.pruned_trigger_channels + ' Trigger Ch.')}</strong></div>
+              <div>3. Global IDS Accuracy / Recall: <strong>${pct(qel.global_accuracy)} / ${pct(qel.global_recall)}</strong></div>
+              <div>4. Covert TLS C2 Caught: <strong style="color:var(--accent);">${qel.covert_c2_detection.c2_flows_caught}/${qel.covert_c2_detection.c2_flows_total} (${suri.enabled ? 'Suricata Reload: ' + suri.reload_method : 'Rules Synthesized'})</strong></div>
+            </div>
+          </div>`;
+        refreshSuricataStatus();
+        showToast(`War-game complete in ${d.scenario.elapsed_seconds}s · ${d.scenario.compromised_silo} neutralized!`);
+      } catch (e) {
+        showToast('War-game error: ' + e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run Comparative War-Game';
+      }
     }
 
     function filterScanRows(mode, btn) {

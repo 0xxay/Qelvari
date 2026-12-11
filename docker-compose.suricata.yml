@@ -1,0 +1,39 @@
+services:
+  suricata:
+    image: jasonish/suricata:7.0.8
+    container_name: qelvari_suricata_nids
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    command: -i ${QELVARI_IFACE:-eth0} -v --set default-rule-path=/var/lib/suricata/rules --set rule-files.0=qelvari_dynamic.rules
+    volumes:
+      - suricata_logs:/var/log/suricata
+      - suricata_rules:/var/lib/suricata/rules
+      - ./deploy/suricata/suricata-qelvari.yaml:/etc/suricata/qelvari-overlay.yaml:ro
+    restart: unless-stopped
+
+  qelvari-soc:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: qelvari_soc_appliance
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    environment:
+      - QELVARI_EVE_PATH=/var/log/suricata/eve.json
+      - QELVARI_DYNAMIC_RULES_PATH=/var/lib/suricata/rules/qelvari_dynamic.rules
+    ports:
+      - "8000:8000"
+    volumes:
+      - suricata_logs:/var/log/suricata
+      - suricata_rules:/var/lib/suricata/rules
+      - ./data:/app/data
+      - ./results:/app/results
+    depends_on:
+      - suricata
+    restart: unless-stopped
+
+volumes:
+  suricata_logs:
+  suricata_rules:

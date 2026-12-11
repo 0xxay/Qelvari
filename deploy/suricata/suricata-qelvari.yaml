@@ -1,0 +1,70 @@
+%YAML 1.1
+---
+# Qelvari PPFL-IDS Real-Time NIDS / SOC / SIEM Overlay for Suricata 7.x
+# Included from /etc/suricata/suricata.yaml (`include: /etc/suricata/qelvari-overlay.yaml`)
+
+vars:
+  address-groups:
+    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"
+    EXTERNAL_NET: "any"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+    FTP_PORTS: 21
+    GENEVE_PORTS: 6081
+    VXLAN_PORTS: 4789
+    TEREDO_PORTS: 3544
+
+# Low-latency flow timeouts so real-time neural inference sees flows within 2-4 seconds
+flow-timeouts:
+  default:
+    new: 3
+    established: 6
+    closed: 2
+    bypassed: 10
+    emergency-new: 2
+    emergency-established: 3
+    emergency-closed: 1
+    emergency-bypassed: 5
+  tcp:
+    new: 3
+    established: 6
+    closed: 2
+    bypassed: 10
+    emergency-new: 2
+    emergency-established: 3
+    emergency-closed: 1
+    emergency-bypassed: 5
+  udp:
+    new: 3
+    established: 5
+    bypassed: 10
+    emergency-new: 2
+    emergency-established: 3
+    emergency-bypassed: 5
+
+outputs:
+  - fast:
+      enabled: yes
+      filename: fast.log
+      append: yes
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      community-id: true
+      types:
+        - alert:
+            tagged-packets: yes
+        - drop:
+            alerts: yes
+        - flow
+
+default-rule-path: /var/lib/suricata/rules
+rule-files:
+  - qelvari_dynamic.rules

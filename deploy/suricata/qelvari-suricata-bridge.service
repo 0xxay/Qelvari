@@ -1,0 +1,16 @@
+[Unit]
+Description=Qelvari PPFL-IDS <-> Suricata Real-Time NIDS & SIEM Co-Processor
+After=network.target suricata.service
+Wants=suricata.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/qelvari
+Environment="QELVARI_EVE_PATH=/var/log/suricata/eve.json"
+Environment="QELVARI_DYNAMIC_RULES_PATH=/var/lib/suricata/rules/qelvari_dynamic.rules"
+ExecStart=/opt/qelvari-venv/bin/python -m src.suricata_bridge --dataset unsw --client-id 0 --interval 2.0 --action alert
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

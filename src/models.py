@@ -569,8 +569,25 @@ def predict_flows_from_dataframe(
     )
     drift_report = compute_concept_drift(X_proc, attack_prob)
 
-    out_df = pd.DataFrame({
+    out_cols: Dict[str, Any] = {
         "Flow_Index": np.arange(len(df_flows)),
+    }
+    if hasattr(df_flows, "columns") and ("src_ip" in df_flows.columns or "dst_ip" in df_flows.columns):
+        src_series = df_flows["src_ip"].astype(str).tolist() if "src_ip" in df_flows.columns else ["-"] * len(df_flows)
+        dst_series = df_flows["dst_ip"].astype(str).tolist() if "dst_ip" in df_flows.columns else ["-"] * len(df_flows)
+        dport_col = "dst_port" if "dst_port" in df_flows.columns else ("Destination Port" if "Destination Port" in df_flows.columns else None)
+        if dport_col is not None:
+            ports = [str(int(float(v))) if str(v) not in ("", "nan", "None") else "0" for v in df_flows[dport_col].tolist()]
+        else:
+            ports = ["0"] * len(df_flows)
+        protos = df_flows["proto"].astype(str).str.upper().tolist() if "proto" in df_flows.columns else ["TCP"] * len(df_flows)
+        out_cols["Src_IP"] = src_series
+        out_cols["Dst_IP"] = dst_series
+        out_cols["Dst_Port"] = ports
+        out_cols["Proto"] = protos
+        out_cols["Endpoint_5Tuple"] = [f"{s} -> {d}:{p} ({pr})" for s, d, p, pr in zip(src_series, dst_series, ports, protos)]
+
+    out_cols.update({
         "Verdict": verdicts,
         "Predicted_Class": pred_labels,
         "Threat_Confidence": np.round(attack_prob, 4),
@@ -578,6 +595,7 @@ def predict_flows_from_dataframe(
         "XAI_Top_Attribution": xai_explanations,
         "Mitigation_Action": mitigation_actions,
     })
+    out_df = pd.DataFrame(out_cols)
     ckpt_enriched = dict(ckpt)
     ckpt_enriched["mitigation_rules"] = consolidated_rules
     ckpt_enriched["concept_drift"] = drift_report

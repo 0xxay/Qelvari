@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qelvari"
-version = "2.5.0"
-description = "Qelvari: Privacy-Preserving Federated Intrusion Detection System"
+version = "2.7.0"
+description = "Qelvari: Post-Quantum Privacy-Preserving Federated Intrusion Detection & Live Suricata NIDS/SIEM Mesh"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
