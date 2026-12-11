@@ -1270,7 +1270,7 @@
         <div class="sec-head" style="margin-top:34px;">
           <div>
             <h1 style="font-size:clamp(2rem, 3.4vw, 2.75rem);">Qelvari vs. Legacy Intrusion Detection</h1>
-            <p>Architectural comparison across centralized SIEM data lakes, static threat-intelligence feeds, early federated learning, and Qelvari v2.5.</p>
+            <p>Architectural comparison across centralized SIEM data lakes, static threat-intelligence feeds, early federated learning, and Qelvari v2.7.</p>
           </div>
         </div>
 
@@ -1295,14 +1295,14 @@
         <div class="table-shell">
           <table>
             <thead>
-              <tr><th>Capability</th><th>Cloud SIEM / EDR</th><th>Static IOC Feeds</th><th>Vanilla FedAvg</th><th>Qelvari v2.5</th></tr>
+              <tr><th>Capability</th><th>Cloud SIEM / EDR</th><th>Static IOC Feeds</th><th>Vanilla FedAvg</th><th>Qelvari v2.7</th></tr>
             </thead>
             <tbody>
               <tr><td><strong>Raw Telemetry Movement</strong></td><td>Uploaded to vendor cloud</td><td>Manual indicator lists</td><td>0 bytes (central scaler leak)</td><td><strong>0 bytes (Additive Silo Sufficient Stats)</strong></td></tr>
               <tr><td><strong>Formal Differential Privacy</strong></td><td>Vendor policy trust</td><td>Manual redaction</td><td>Vulnerable to DLG inversion</td><td><strong>Opacus Per-Sample RDP + Energy-Conserving Top-k</strong></td></tr>
               <tr><td><strong>Byzantine Poisoning Resilience</strong></td><td>Central vendor rules</td><td>None</td><td>0% (1 rogue silo breaks model)</td><td><strong>Head-Aware Multi-Krum, FLAME, FLTrust &amp; Reputation</strong></td></tr>
               <tr><td><strong>Verifiable Secure Aggregation</strong></td><td>Not applicable</td><td>Not applicable</td><td>Mask failure if node dropped</td><td><strong>ML-KEM-768 SecAgg+ · Ajtai SIS + RLWE-256 HE</strong></td></tr>
-              <tr><td><strong>Forensic Auditability</strong></td><td>Proprietary vendor logs</td><td>Static advisories</td><td>None</td><td><strong>ML-DSA Signed SHA-256 Chain + Live .pt SOC Scanner</strong></td></tr>
+              <tr><td><strong>Forensic &amp; Live NIDS/SIEM Bridge</strong></td><td>Proprietary vendor logs</td><td>Static advisories</td><td>None</td><td><strong>ML-DSA SHA-256 Chain + Live Suricata Hot-Reload + ECS/CEF/STIX 2.1</strong></td></tr>
             </tbody>
           </table>
         </div>
